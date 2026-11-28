@@ -55,8 +55,9 @@ Output mode closes by itself after 30 s without input (each dial turn restarts t
 
 Click a dial in OpenDeck to open its settings.
 
-- **This dial**: the application it controls (or automatic, by position), and what a click
-  does: next application, or mute / unmute.
+- **This dial**: the application it controls (or automatic, by position), what a click
+  does (next application, or mute / unmute), and the effect when it changes application:
+  zoom, crossfade, slide left or slide up.
 - **All dials**: volume step, fine step (dial held down), maximum volume (Linux, up to
   150 %), long-press duration, output-mode timeout, screen language (automatic, English,
   French) and debug logs.

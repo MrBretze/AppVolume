@@ -50,6 +50,15 @@
 			<option value="mute" data-i18n="click.mute">Mute / unmute</option>
 		</select>
 	</div>
+	<div class="row">
+		<label for="appSwitchEffect" data-i18n="appSwitchEffect">App change effect</label>
+		<select id="appSwitchEffect">
+			<option value="zoom" data-i18n="appSwitchEffect.zoom">Zoom</option>
+			<option value="crossfade" data-i18n="appSwitchEffect.crossfade">Crossfade</option>
+			<option value="slideLeft" data-i18n="appSwitchEffect.slideLeft">Slide left</option>
+			<option value="slideUp" data-i18n="appSwitchEffect.slideUp">Slide up</option>
+		</select>
+	</div>
 	<p class="hint" data-i18n="hint.dial">Turn: volume. Hold: choose the output device.</p>
 
 	<h3 data-i18n="section.all">All dials</h3>
@@ -170,6 +179,7 @@ function renderApps() {
 function showDialSettings() {
 	renderApps();
 	$("click").value = dialSettings.click || "nextApp";
+	$("appSwitchEffect").value = dialSettings.appSwitchEffect || "zoom";
 }
 
 function showGlobalSettings() {
@@ -202,6 +212,10 @@ $("app").addEventListener("change", () => {
 });
 $("click").addEventListener("change", () => {
 	dialSettings.click = $("click").value;
+	saveDialSettings();
+});
+$("appSwitchEffect").addEventListener("change", () => {
+	dialSettings.appSwitchEffect = $("appSwitchEffect").value;
 	saveDialSettings();
 });
 for (const id of SLIDERS) {

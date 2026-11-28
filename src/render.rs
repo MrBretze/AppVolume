@@ -1,6 +1,7 @@
 //! What each dial's LCD segment shows, as `setFeedback` payloads for the layouts in
 //! `assets/layouts/`. Key names here must match the `key` fields of those files.
 
+use crate::animation::mix;
 use crate::i18n::t;
 
 use serde_json::{Map, Value, json};
@@ -14,6 +15,10 @@ const WHITE: &str = "#e8eaed";
 const GREY: &str = "#9aa0a6";
 const DIM: &str = "#80868b";
 const GREEN: &str = "#81c995";
+const RED: &str = "#ff6659";
+const BOOST_FILL: &str = "#e53935";
+/// Icon opacity of a muted app.
+const MUTED_ICON_OPACITY: f32 = 0.4;
 
 /// Rough number of characters that fit on one 122 px wide line at 15 px.
 const LINE_CHARS: usize = 16;
@@ -21,12 +26,30 @@ const LINE_CHARS: usize = 16;
 pub struct Screen {
 	pub layout: &'static str,
 	pub feedback: Map<String, Value>,
+	/// What the screen is about ("volume:<app>", "output:<app>"…): when it changes, the
+	/// dial plays a transition (see [`crate::animation`]).
+	pub scene: String,
+	/// The app icon shown, before any effect.
+	pub icon: Option<String>,
+}
+
+impl Screen {
+	pub fn with_scene(mut self, scene: String) -> Self {
+		self.scene = scene;
+		self
+	}
 }
 
 /// What the volume layout shows about the selected app.
 pub enum VolumeLine<'a> {
-	/// Volume, `1.0` = 100 %.
-	Level { volume: f32, muted: bool },
+	Level {
+		/// Volume written as text, `1.0` = 100 %.
+		volume: f32,
+		/// Volume the bar shows, gliding towards `volume`.
+		bar: f32,
+		/// 0 = playing, 1 = muted; in between while the mute effect plays.
+		mute: f32,
+	},
 	/// Free text instead of a level ("Not playing", an error…).
 	Message(&'a str),
 }
@@ -34,29 +57,42 @@ pub enum VolumeLine<'a> {
 /// `max_percent`: highest volume the dial allows; above 100 the red boost bar is shown.
 pub fn volume_screen(icon: &str, name: &str, line: VolumeLine<'_>, max_percent: u32) -> Screen {
 	let boost = max_percent > 100;
-	let (text, text_color, percent, fill) = match line {
-		VolumeLine::Level { volume, muted } => {
+	let (text, text_color, bar, fill, boost_fill, icon_opacity) = match line {
+		VolumeLine::Level { volume, bar, mute } => {
 			let percent = (volume * 100.0).round().max(0.0);
 			// The 22 px line only fits ~11 characters: when muted, the grey bar shows the level.
-			let text = if muted {
+			let text = if mute >= 0.5 {
 				t("muted").to_owned()
 			} else {
 				format!("{percent:.0}%")
 			};
-			let color = if muted {
-				DIM
-			} else if percent > 100.0 {
-				"#ff6659"
-			} else {
-				WHITE
-			};
-			(text, color, percent, if muted { DIM } else { WHITE })
+			let color = if percent > 100.0 { RED } else { WHITE };
+			(
+				text,
+				mix(color, DIM, mute),
+				(bar * 100.0).max(0.0),
+				mix(WHITE, DIM, mute),
+				mix(BOOST_FILL, DIM, mute),
+				1.0 - (1.0 - MUTED_ICON_OPACITY) * mute,
+			)
 		}
-		VolumeLine::Message(message) => (message.to_owned(), GREY, 0.0, DIM),
+		VolumeLine::Message(message) => (
+			message.to_owned(),
+			GREY.to_owned(),
+			0.0,
+			DIM.to_owned(),
+			BOOST_FILL.to_owned(),
+			1.0,
+		),
 	};
+	// Rounded so that a gliding bar sends one value per visible step.
+	let bar = (bar * 10.0).round() / 10.0;
 
 	let mut feedback = Map::new();
-	feedback.insert("app_icon".into(), json!(icon));
+	feedback.insert(
+		"app_icon".into(),
+		json!({ "value": icon, "opacity": icon_opacity }),
+	);
 	feedback.insert("app_name".into(), json!({ "value": name }));
 	feedback.insert(
 		"volume_text".into(),
@@ -64,14 +100,15 @@ pub fn volume_screen(icon: &str, name: &str, line: VolumeLine<'_>, max_percent: 
 	);
 	feedback.insert(
 		"volume_bar".into(),
-		json!({ "value": percent.min(100.0), "bar_fill_c": fill }),
+		json!({ "value": bar.min(100.0), "bar_fill_c": fill }),
 	);
 	if boost {
 		feedback.insert(
 			"boost_bar".into(),
 			json!({
-				"value": percent.clamp(100.0, max_percent as f32),
+				"value": bar.clamp(100.0, max_percent as f32),
 				"range": { "min": 100, "max": max_percent },
+				"bar_fill_c": boost_fill,
 			}),
 		);
 	}
@@ -82,6 +119,8 @@ pub fn volume_screen(icon: &str, name: &str, line: VolumeLine<'_>, max_percent: 
 			LAYOUT_VOLUME_CAPPED
 		},
 		feedback,
+		scene: String::new(),
+		icon: Some(icon.to_owned()),
 	}
 }
 
@@ -132,6 +171,8 @@ pub fn output_screen(icon: &str, output: Option<OutputLine<'_>>) -> Screen {
 	Screen {
 		layout: LAYOUT_OUTPUT,
 		feedback,
+		scene: String::new(),
+		icon: Some(icon.to_owned()),
 	}
 }
 
@@ -146,6 +187,8 @@ pub fn confirm_screen(frame: &str, output_name: &str) -> Screen {
 	Screen {
 		layout: LAYOUT_CONFIRM,
 		feedback,
+		scene: String::new(),
+		icon: None,
 	}
 }
 
@@ -199,7 +242,8 @@ mod tests {
 			"App",
 			VolumeLine::Level {
 				volume: 1.25,
-				muted: false,
+				bar: 1.25,
+				mute: 0.0,
 			},
 			150,
 		);
@@ -211,7 +255,8 @@ mod tests {
 			"App",
 			VolumeLine::Level {
 				volume: 0.4,
-				muted: false,
+				bar: 0.4,
+				mute: 0.0,
 			},
 			100,
 		);

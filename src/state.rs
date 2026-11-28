@@ -1,6 +1,7 @@
 //! Plugin-wide state: the latest mixer snapshot, icon cache, per-dial state, and the
 //! code that turns them into LCD feedback.
 
+use crate::animation;
 use crate::audio::{self, AppStream, AudioBackend, AudioError, OutputDevice, Volume};
 use crate::dial::{Dial, Mode};
 use crate::i18n::t;
@@ -22,6 +23,9 @@ use tokio::sync::Notify;
 const PENDING_VOLUME_HOLD: Duration = Duration::from_millis(1000);
 
 pub static PLUGIN: LazyLock<Plugin> = LazyLock::new(Plugin::new);
+
+/// Scene prefix of an app's volume screen (see [`Screen::scene`]).
+pub const VOLUME_SCENE: &str = "volume:";
 
 pub struct Plugin {
 	pub backend: Arc<dyn AudioBackend>,
@@ -232,17 +236,51 @@ pub async fn refresh() {
 		.retain(|_, (_, at)| at.elapsed() < PENDING_VOLUME_HOLD);
 }
 
-/// Bring a dial's LCD up to date, sending only what changed since last time.
+/// Bring a dial's LCD up to date, sending only what changed since last time. Starts a
+/// task that sends the next frames while something moves (see [`crate::animation`]).
 pub async fn redraw(instance: &Instance) {
+	if send_frame(instance, false).await {
+		tokio::spawn(animate(instance.instance_id.clone()));
+	}
+}
+
+/// Send the next frames of a dial until nothing moves any more.
+async fn animate(instance_id: InstanceId) {
+	loop {
+		tokio::time::sleep(animation::FRAME).await;
+		let moving = match openaction::get_instance(instance_id.clone()).await {
+			Some(instance) => send_frame(&instance, true).await,
+			None => false,
+		};
+		if !moving {
+			if let Some(mut dial) = PLUGIN.dials.get_mut(&instance_id) {
+				dial.animating = false;
+			}
+			return;
+		}
+	}
+}
+
+/// Send the current frame. From [`redraw`], returns whether to start [`animate`]; from
+/// [`animate`] (`from_animation`), whether it should go on.
+async fn send_frame(instance: &Instance, from_animation: bool) -> bool {
 	let apps = PLUGIN.apps();
 	let outputs = PLUGIN.outputs();
 	let status = PLUGIN.status();
+	let now = Instant::now();
 
-	let (new_layout, diff) = {
+	let (new_layout, diff, new_image, result) = {
 		let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) else {
-			return;
+			return false;
 		};
-		let screen = screen_for(&dial, &apps, &outputs, status);
+		dial.expire_confirmation();
+		let target = screen_for(&mut dial, &apps, &outputs, status, now);
+		let new_image =
+			action_image(&target, &apps).filter(|image| dial.sent_image.as_ref() != Some(image));
+		if let Some(image) = &new_image {
+			dial.sent_image = Some(image.clone());
+		}
+		let screen = dial.frame(target, now);
 		let new_layout = (dial.sent_layout != Some(screen.layout)).then_some(screen.layout);
 		if new_layout.is_some() {
 			// Switching layouts resets every item, so everything must be sent again.
@@ -257,10 +295,20 @@ pub async fn redraw(instance: &Instance) {
 		for (k, v) in &diff {
 			dial.sent.insert(k.clone(), v.clone());
 		}
-		(new_layout, diff)
+		// Decided under the same lock as the frame, so no frame is left out.
+		let moving = dial.is_animating(now);
+		let result = if from_animation {
+			moving
+		} else {
+			let start = moving && !dial.animating;
+			dial.animating |= start;
+			start
+		};
+		(new_layout, diff, new_image, result)
 	};
 
-	if new_layout.is_some() || !diff.is_empty() {
+	// Frames of an animation are not logged: there are 25 per second.
+	if !from_animation && (new_layout.is_some() || !diff.is_empty()) {
 		// Values are left out: the icon is a long data URL.
 		log::debug!(
 			"Redraw {}: layout {:?}, keys {:?}",
@@ -269,16 +317,69 @@ pub async fn redraw(instance: &Instance) {
 			diff.keys().collect::<Vec<_>>()
 		);
 	}
-	let mut result = Ok(());
+	let mut sent = Ok(());
 	if let Some(layout) = new_layout {
-		result = instance.set_feedback_layout(layout.to_owned()).await;
+		sent = instance.set_feedback_layout(layout.to_owned()).await;
 	}
-	if result.is_ok() && !diff.is_empty() {
-		result = instance.set_feedback(&Value::Object(diff)).await;
+	if sent.is_ok() && !diff.is_empty() {
+		sent = instance.set_feedback(&Value::Object(diff)).await;
 	}
-	if let Err(error) = result {
+	if let Err(error) = sent {
 		log::warn!("Could not update dial {}: {error}", instance.instance_id);
 		forget_sent(&instance.instance_id);
+	}
+	if let Some(image) = new_image {
+		log::debug!("Action image of {}: {image:?}", instance.instance_id);
+		let image = image.map(|image| image.render());
+		if let Err(error) = instance.set_image(image, None).await {
+			log::warn!(
+				"Could not set the image of {}: {error}",
+				instance.instance_id
+			);
+		}
+	}
+	result
+}
+
+/// What the image OpenDeck shows for a dial in its window is made of (see
+/// [`icons::action_image`]). Compared to decide when to send a new one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionImage {
+	app_key: String,
+	/// Volume in percent, rounded to 2 % (a finer change would not show), and muted.
+	/// `None` while the app is not playing.
+	level: Option<(u32, bool)>,
+}
+
+impl ActionImage {
+	fn render(&self) -> String {
+		let icon = icons::from_data_url(&PLUGIN.icon(&self.app_key)).unwrap_or_default();
+		let level = self.level.map(|(percent, muted)| icons::RingLevel {
+			volume: percent as f32 / 100.0,
+			muted,
+		});
+		icons::action_image(&icon, level.as_ref())
+	}
+}
+
+/// The image OpenDeck should show for the dial: the app the screen is about, or the
+/// plugin's default image (`Some(None)`) when there is none. `None`: keep the current one
+/// (the "output changed" screen).
+fn action_image(screen: &Screen, apps: &[AppStream]) -> Option<Option<ActionImage>> {
+	let (kind, app_key) = screen.scene.split_once(':').unwrap_or((&screen.scene, ""));
+	match kind {
+		"confirm" => None,
+		"volume" | "output" if !app_key.is_empty() => {
+			let level = apps.iter().find(|a| a.key == app_key).map(|app| {
+				let percent = (app.volume * 50.0).round() as u32 * 2;
+				(percent, app.muted)
+			});
+			Some(Some(ActionImage {
+				app_key: app_key.to_owned(),
+				level,
+			}))
+		}
+		_ => Some(None),
 	}
 }
 
@@ -299,7 +400,13 @@ pub fn forget_all_sent() {
 	}
 }
 
-fn screen_for(dial: &Dial, apps: &[AppStream], outputs: &[OutputDevice], status: Status) -> Screen {
+fn screen_for(
+	dial: &mut Dial,
+	apps: &[AppStream],
+	outputs: &[OutputDevice],
+	status: Status,
+	now: Instant,
+) -> Screen {
 	let max_percent = PLUGIN.max_percent();
 	let fallback = &PLUGIN.fallback_icon;
 	match status {
@@ -309,7 +416,8 @@ fn screen_for(dial: &Dial, apps: &[AppStream], outputs: &[OutputDevice], status:
 				t("no_audio_access"),
 				VolumeLine::Message(t("see_readme")),
 				max_percent,
-			);
+			)
+			.with_scene("status:unavailable".into());
 		}
 		Status::Unsupported => {
 			return render::volume_screen(
@@ -317,7 +425,8 @@ fn screen_for(dial: &Dial, apps: &[AppStream], outputs: &[OutputDevice], status:
 				t("not_supported"),
 				VolumeLine::Message(t("on_this_os")),
 				max_percent,
-			);
+			)
+			.with_scene("status:unsupported".into());
 		}
 		Status::Ok => {}
 	}
@@ -328,7 +437,7 @@ fn screen_for(dial: &Dial, apps: &[AppStream], outputs: &[OutputDevice], status:
 			.get(confirm.frame())
 			.map(String::as_str)
 			.unwrap_or("");
-		return render::confirm_screen(frame, &confirm.output_name);
+		return render::confirm_screen(frame, &confirm.output_name).with_scene("confirm".into());
 	}
 
 	let selected = dial.selected_app(apps);
@@ -341,29 +450,38 @@ fn screen_for(dial: &Dial, apps: &[AppStream], outputs: &[OutputDevice], status:
 				is_current: app.output_id.as_deref() == Some(o.id.as_str()),
 			});
 			render::output_screen(&PLUGIN.icon(&app.key), line)
+				.with_scene(format!("output:{}", app.key))
 		}
-		(_, Some(app)) => render::volume_screen(
-			&PLUGIN.icon(&app.key),
-			audio::display_name(&app.key, &app.name),
-			VolumeLine::Level {
-				volume: app.volume,
-				muted: app.muted,
-			},
-			max_percent,
-		),
+		(_, Some(app)) => {
+			let bar = animation::glide(&mut dial.bar, app.volume, now);
+			let mute = animation::glide(&mut dial.mute, if app.muted { 1.0 } else { 0.0 }, now);
+			render::volume_screen(
+				&PLUGIN.icon(&app.key),
+				audio::display_name(&app.key, &app.name),
+				VolumeLine::Level {
+					volume: app.volume,
+					bar,
+					mute,
+				},
+				max_percent,
+			)
+			.with_scene(format!("{VOLUME_SCENE}{}", app.key))
+		}
 		(_, None) => match dial.remembered_app() {
 			Some((key, name)) => render::volume_screen(
 				&PLUGIN.icon(key),
 				audio::display_name(key, name),
 				VolumeLine::Message(t("not_playing")),
 				max_percent,
-			),
+			)
+			.with_scene(format!("{VOLUME_SCENE}{key}")),
 			None => render::volume_screen(
 				fallback,
 				t("no_audio"),
 				VolumeLine::Message(t("nothing_playing")),
 				max_percent,
-			),
+			)
+			.with_scene(VOLUME_SCENE.into()),
 		},
 	}
 }
@@ -372,5 +490,32 @@ fn screen_for(dial: &Dial, apps: &[AppStream], outputs: &[OutputDevice], status:
 pub async fn redraw_all() {
 	for instance in openaction::visible_instances(crate::action::AppVolumeAction::UUID).await {
 		redraw(&instance).await;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn action_image_follows_the_app() {
+		let screen = |scene: &str| Screen {
+			layout: render::LAYOUT_VOLUME,
+			feedback: Map::new(),
+			scene: scene.to_owned(),
+			icon: None,
+		};
+		let image = |key: &str| {
+			Some(Some(ActionImage {
+				app_key: key.to_owned(),
+				level: None,
+			}))
+		};
+		// Apps that are not playing: no level, so no mixer access is needed.
+		assert_eq!(action_image(&screen("volume:zen"), &[]), image("zen"));
+		assert_eq!(action_image(&screen("output:zen"), &[]), image("zen"));
+		assert_eq!(action_image(&screen("volume:"), &[]), Some(None));
+		assert_eq!(action_image(&screen("status:unavailable"), &[]), Some(None));
+		assert_eq!(action_image(&screen("confirm"), &[]), None);
 	}
 }

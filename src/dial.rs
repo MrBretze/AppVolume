@@ -4,8 +4,10 @@
 //! Output mode: turn = browse outputs, click = move the app there, long press = cancel.
 
 use crate::action::{ClickAction, Settings};
+use crate::animation::{self, AppSwitchEffect, IconChange, Transition, Tween};
 use crate::audio::AppStream;
 use crate::config;
+use crate::render::Screen;
 use crate::state::{self, PLUGIN};
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,17 +16,15 @@ use std::time::{Duration, Instant};
 use openaction::Instance;
 use serde_json::{Map, Value};
 
-/// Time between two frames of the "output changed" animation.
-const CONFIRM_FRAME: Duration = Duration::from_millis(40);
+/// Time between two frames of the "output changed" check animation.
+const CONFIRM_FRAME: Duration = animation::FRAME;
 /// How long the "output changed" screen stays (animation, then the result held still).
 const CONFIRM_DURATION: Duration = Duration::from_millis(1400);
 
 static PRESS_IDS: AtomicU64 = AtomicU64::new(0);
-static CONFIRM_IDS: AtomicU64 = AtomicU64::new(0);
 
 /// "Output changed" screen shown after a successful output change.
 pub struct Confirmation {
-	id: u64,
 	pub output_name: String,
 	started: Instant,
 }
@@ -49,14 +49,26 @@ pub struct Dial {
 	app_key: Option<String>,
 	app_name: Option<String>,
 	click: ClickAction,
+	app_switch_effect: AppSwitchEffect,
 	/// Which app to show while none was chosen, so dials start on different apps.
 	default_slot: usize,
 	/// Index into the output list while in output mode.
 	pub output_cursor: usize,
 	press: Option<Press>,
 	last_input: Instant,
-	/// Shown instead of the volume while set (see [`animate_confirmation`]).
+	/// Shown instead of the volume while set, for [`CONFIRM_DURATION`].
 	pub confirm: Option<Confirmation>,
+	/// Scene and icon of the last screen (see [`Screen::scene`]).
+	scene: Option<String>,
+	scene_icon: Option<String>,
+	transition: Option<Transition>,
+	/// Volume bar and mute dimming of the shown app.
+	pub(crate) bar: Option<Tween>,
+	pub(crate) mute: Option<Tween>,
+	/// A task is sending animation frames (see [`state::redraw`]).
+	pub(crate) animating: bool,
+	/// Image last sent for OpenDeck's window (`Some(None)`: the default one).
+	pub(crate) sent_image: Option<Option<state::ActionImage>>,
 	/// Layout and feedback values last sent to the device (see [`state::redraw`]).
 	pub(crate) sent_layout: Option<&'static str>,
 	pub(crate) sent: Map<String, Value>,
@@ -76,11 +88,19 @@ impl Dial {
 			app_key: settings.app.clone(),
 			app_name: settings.app_name.clone(),
 			click: settings.click,
+			app_switch_effect: settings.app_switch_effect,
 			default_slot,
 			output_cursor: 0,
 			press: None,
 			last_input: Instant::now(),
 			confirm: None,
+			scene: None,
+			scene_icon: None,
+			transition: None,
+			bar: None,
+			mute: None,
+			animating: false,
+			sent_image: None,
 			sent_layout: None,
 			sent: Map::new(),
 		}
@@ -101,6 +121,64 @@ impl Dial {
 		Some((key, self.app_name.as_deref().unwrap_or(key)))
 	}
 
+	/// Something on the screen still moves at `now`.
+	pub fn is_animating(&self, now: Instant) -> bool {
+		self.confirm.is_some()
+			|| self.transition.as_ref().is_some_and(|t| t.running(now))
+			|| self.bar.as_ref().is_some_and(|t| t.running(now))
+			|| self.mute.as_ref().is_some_and(|t| t.running(now))
+	}
+
+	/// End the "output changed" screen once it has been shown long enough.
+	pub fn expire_confirmation(&mut self) {
+		if self
+			.confirm
+			.as_ref()
+			.is_some_and(|c| c.started.elapsed() >= CONFIRM_DURATION)
+		{
+			self.confirm = None;
+		}
+	}
+
+	/// The frame to send now for the wanted screen `target`. Starts a transition when the
+	/// scene changes, from what the device shows.
+	pub fn frame(&mut self, mut target: Screen, now: Instant) -> Screen {
+		animation::normalize(&mut target.feedback);
+		if self.scene.as_deref() != Some(target.scene.as_str()) {
+			if self.scene.is_some()
+				&& let Some(layout) = self.sent_layout
+				&& !self.sent.is_empty()
+			{
+				let icons = self.icon_change(&target);
+				self.transition = Some(Transition::new(layout, self.sent.clone(), icons, now));
+			}
+			self.scene = Some(target.scene.clone());
+		}
+		self.scene_icon = target.icon.clone();
+		match &self.transition {
+			Some(transition) if transition.running(now) => transition.frame(target, now),
+			_ => {
+				self.transition = None;
+				target
+			}
+		}
+	}
+
+	/// Old and new icons when the dial switches from one app's volume to another's.
+	fn icon_change(&self, target: &Screen) -> Option<IconChange> {
+		let is_volume = |scene: &str| scene.starts_with(state::VOLUME_SCENE);
+		if !is_volume(self.scene.as_deref()?) || !is_volume(&target.scene) {
+			return None;
+		}
+		let old = crate::icons::from_data_url(self.scene_icon.as_deref()?)?;
+		let new = crate::icons::from_data_url(target.icon.as_deref()?)?;
+		Some(IconChange {
+			old,
+			new,
+			effect: self.app_switch_effect,
+		})
+	}
+
 	pub fn forget_sent(&mut self) {
 		self.sent.clear();
 		self.sent_layout = None;
@@ -111,6 +189,7 @@ impl Dial {
 		self.app_key = settings.app.clone();
 		self.app_name = settings.app_name.clone();
 		self.click = settings.click;
+		self.app_switch_effect = settings.app_switch_effect;
 	}
 
 	fn settings(&self) -> Settings {
@@ -118,6 +197,7 @@ impl Dial {
 			app: self.app_key.clone(),
 			app_name: self.app_name.clone(),
 			click: self.click,
+			app_switch_effect: self.app_switch_effect,
 		}
 	}
 }
@@ -366,15 +446,13 @@ async fn apply_output(instance: &Instance) {
 		tokio::task::spawn_blocking(move || backend.move_to_output(&app_key, &output_id)).await;
 	match result {
 		Ok(Ok(())) => {
-			let id = CONFIRM_IDS.fetch_add(1, Ordering::Relaxed);
 			if let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) {
 				dial.confirm = Some(Confirmation {
-					id,
 					output_name,
 					started: Instant::now(),
 				});
 			}
-			tokio::spawn(animate_confirmation(instance.instance_id.clone(), id));
+			state::redraw(instance).await;
 		}
 		Ok(Err(error)) => {
 			log::warn!("Could not change the output: {error}");
@@ -384,34 +462,6 @@ async fn apply_output(instance: &Instance) {
 		Err(_) => log::error!("Output change task panicked"),
 	}
 	PLUGIN.changed.notify_one();
-}
-
-/// Play the "output changed" animation, then go back to the volume screen.
-/// Stops early if the confirmation was replaced or cancelled by input.
-async fn animate_confirmation(instance_id: String, id: u64) {
-	loop {
-		let finished = match PLUGIN.dials.get_mut(&instance_id) {
-			Some(mut dial) => match &dial.confirm {
-				Some(c) if c.id == id => {
-					let done = c.started.elapsed() >= CONFIRM_DURATION;
-					if done {
-						dial.confirm = None;
-					}
-					done
-				}
-				// Cancelled by input or replaced by a newer confirmation.
-				_ => return,
-			},
-			None => return,
-		};
-		if let Some(instance) = openaction::get_instance(instance_id.clone()).await {
-			state::redraw(&instance).await;
-		}
-		if finished {
-			return;
-		}
-		tokio::time::sleep(CONFIRM_FRAME).await;
-	}
 }
 
 /// Leave output mode on dials that have been idle for a while.

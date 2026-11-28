@@ -16,6 +16,8 @@ pub struct Settings {
 	pub app_name: Option<String>,
 	/// What a short click does in volume mode.
 	pub click: ClickAction,
+	/// How the icon changes when the dial switches apps.
+	pub app_switch_effect: crate::animation::AppSwitchEffect,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

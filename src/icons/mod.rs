@@ -167,6 +167,160 @@ fn fit(img: RgbaImage, size: u32) -> RgbaImage {
 	canvas
 }
 
+/// The image of a data URL made by [`to_data_url`].
+pub fn from_data_url(url: &str) -> Option<RgbaImage> {
+	let encoded = url.strip_prefix("data:image/png;base64,")?;
+	let png = base64::engine::general_purpose::STANDARD
+		.decode(encoded)
+		.ok()?;
+	let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+		.ok()?
+		.to_rgba8();
+	Some(fit(img, ICON_SIZE))
+}
+
+/// Gap between the two icons while they slide.
+const SLIDE_GAP: u32 = 8;
+
+/// Side of the image OpenDeck shows for a dial in its window (twice the 72 px slot, for
+/// sharp HiDPI screens).
+const ACTION_IMAGE_SIZE: u32 = 144;
+/// Side of the app icon inside it: the size icons are rendered at, so it stays sharp.
+const ACTION_ICON_SIZE: u32 = ICON_SIZE;
+
+/// Volume shown by the ring of [`action_image`].
+pub struct RingLevel {
+	/// `1.0` = 100 %.
+	pub volume: f32,
+	pub muted: bool,
+}
+
+/// The plugin's logo with the app inside: the ring shows the volume, one full turn for
+/// 100 %; above that, the extra goes round again in red. The app icon takes the place of
+/// the speaker. Without a level, the ring is empty.
+pub fn action_image(icon: &RgbaImage, level: Option<&RingLevel>) -> String {
+	const CENTER: f32 = 36.0;
+	const RADIUS: f32 = 26.0;
+	// A ring segment from `start` to `end`, as shares of the whole ring from the top.
+	let segment = |start: f32, end: f32, color: &str| -> String {
+		if end - start <= 0.0 {
+			return String::new();
+		}
+		if end - start >= 0.999 {
+			return format!(
+				r#"<circle cx="{CENTER}" cy="{CENTER}" r="{RADIUS}" fill="none" stroke="{color}" stroke-width="6"/>"#
+			);
+		}
+		let point = |share: f32| {
+			let angle = share * std::f32::consts::TAU;
+			(CENTER + RADIUS * angle.sin(), CENTER - RADIUS * angle.cos())
+		};
+		let ((x1, y1), (x2, y2)) = (point(start), point(end));
+		let large = u8::from(end - start > 0.5);
+		format!(
+			r#"<path d="M{x1:.2} {y1:.2}A{RADIUS} {RADIUS} 0 {large} 1 {x2:.2} {y2:.2}" fill="none" stroke="{color}" stroke-width="6" stroke-linecap="round"/>"#
+		)
+	};
+	let mut arcs = String::new();
+	if let Some(level) = level {
+		// The mixer goes up to 150 %: the red turn never closes.
+		let volume = level.volume.clamp(0.0, 2.0);
+		let (white, red) = if level.muted {
+			("#9aa0a6", "#5f6368")
+		} else {
+			("#e8eaed", "#e53935")
+		};
+		arcs += &segment(0.0, volume.min(1.0), white);
+		arcs += &segment(0.0, volume - 1.0, red);
+	}
+	let svg = format!(
+		r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72" width="72" height="72">
+	<circle cx="{CENTER}" cy="{CENTER}" r="{RADIUS}" fill="none" stroke="#5f6368" stroke-width="6"/>
+	{arcs}
+</svg>"##
+	);
+	let Some(mut canvas) = rasterize_svg(svg.as_bytes(), ACTION_IMAGE_SIZE) else {
+		return String::new();
+	};
+	let mut icon = fit(icon.clone(), ACTION_ICON_SIZE);
+	if level.is_some_and(|l| l.muted) {
+		for pixel in icon.pixels_mut() {
+			pixel[3] = (f32::from(pixel[3]) * 0.4).round() as u8;
+		}
+	}
+	let offset = i64::from((ACTION_IMAGE_SIZE - ACTION_ICON_SIZE) / 2);
+	imageops::overlay(&mut canvas, &icon, offset, offset);
+	to_data_url(&canvas)
+}
+
+/// The icon pixmap while switching apps: `old` leaves to the left (or the top, when
+/// `vertical`) as `new` comes in from the other side. `t` goes from 0 (only `old`) to 1
+/// (only `new`).
+pub fn slide_frame(old: &RgbaImage, new: &RgbaImage, t: f32, vertical: bool) -> String {
+	let travel = (ICON_SIZE + SLIDE_GAP) as f32;
+	let shift = (travel * t.clamp(0.0, 1.0)).round() as i64;
+	let at = |offset: i64| if vertical { (0, offset) } else { (offset, 0) };
+	let mut canvas = RgbaImage::new(ICON_SIZE, ICON_SIZE);
+	let (x, y) = at(-shift);
+	imageops::overlay(&mut canvas, old, x, y);
+	let (x, y) = at(travel as i64 - shift);
+	imageops::overlay(&mut canvas, new, x, y);
+	to_data_url(&canvas)
+}
+
+/// The icon pixmap while switching apps: `old` fades into `new` in place. `t` goes from
+/// 0 to 1; `old_opacity` and `new_opacity` are each icon's own opacity (a muted app's
+/// icon is dimmed).
+pub fn crossfade_frame(
+	old: &RgbaImage,
+	new: &RgbaImage,
+	t: f32,
+	old_opacity: f32,
+	new_opacity: f32,
+) -> String {
+	let t = t.clamp(0.0, 1.0);
+	let mut canvas = RgbaImage::new(ICON_SIZE, ICON_SIZE);
+	for (icon, alpha) in [(old, (1.0 - t) * old_opacity), (new, t * new_opacity)] {
+		let mut layer = icon.clone();
+		for pixel in layer.pixels_mut() {
+			pixel[3] = (f32::from(pixel[3]) * alpha).round() as u8;
+		}
+		imageops::overlay(&mut canvas, &layer, 0, 0);
+	}
+	to_data_url(&canvas)
+}
+
+/// Smallest size of an icon while it zooms, as a share of [`ICON_SIZE`].
+const ZOOM_MIN: f32 = 0.6;
+
+/// The icon pixmap while switching apps: `old` shrinks and fades out during the first
+/// half, then `new` grows back in with a small overshoot. `t` goes from 0 to 1, linearly.
+pub fn zoom_frame(old: &RgbaImage, new: &RgbaImage, t: f32) -> String {
+	let t = t.clamp(0.0, 1.0);
+	let (icon, scale, alpha) = if t < 0.5 {
+		let p = t * 2.0;
+		// Ease-in: the old icon leaves quickly once it starts moving.
+		let eased = p * p;
+		(old, 1.0 - (1.0 - ZOOM_MIN) * eased, 1.0 - eased)
+	} else {
+		let p = t * 2.0 - 1.0;
+		// Ease-out-back: overshoots by a few percent, then settles at full size.
+		const C1: f32 = 1.70158;
+		let q = p - 1.0;
+		let back = 1.0 + (C1 + 1.0) * q * q * q + C1 * q * q;
+		(new, ZOOM_MIN + (1.0 - ZOOM_MIN) * back, p.min(1.0))
+	};
+	let size = ((ICON_SIZE as f32 * scale).round() as u32).max(1);
+	let mut scaled = imageops::resize(icon, size, size, imageops::FilterType::Triangle);
+	for pixel in scaled.pixels_mut() {
+		pixel[3] = (f32::from(pixel[3]) * alpha).round() as u8;
+	}
+	let mut canvas = RgbaImage::new(ICON_SIZE, ICON_SIZE);
+	let offset = (i64::from(ICON_SIZE) - i64::from(size)) / 2;
+	imageops::overlay(&mut canvas, &scaled, offset, offset);
+	to_data_url(&canvas)
+}
+
 fn to_data_url(img: &RgbaImage) -> String {
 	let mut png = Vec::new();
 	if let Err(error) = img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png) {
@@ -182,6 +336,48 @@ fn to_data_url(img: &RgbaImage) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn crossfade_goes_from_old_to_new_icon() {
+		let old = RgbaImage::from_pixel(ICON_SIZE, ICON_SIZE, Rgba([255, 0, 0, 255]));
+		let new = RgbaImage::from_pixel(ICON_SIZE, ICON_SIZE, Rgba([0, 0, 255, 255]));
+		let frame = |t| from_data_url(&crossfade_frame(&old, &new, t, 1.0, 1.0)).unwrap();
+		assert_eq!(frame(0.0), old);
+		assert_eq!(frame(1.0), new);
+		let middle = *frame(0.5).get_pixel(0, 0);
+		assert!(middle[0] > 0 && middle[2] > 0);
+	}
+
+	#[test]
+	fn zoom_goes_from_old_to_new_icon() {
+		let old = RgbaImage::from_pixel(ICON_SIZE, ICON_SIZE, Rgba([255, 0, 0, 255]));
+		let new = RgbaImage::from_pixel(ICON_SIZE, ICON_SIZE, Rgba([0, 0, 255, 255]));
+		let frame = |t| from_data_url(&zoom_frame(&old, &new, t)).unwrap();
+		assert_eq!(frame(0.0), old);
+		assert_eq!(frame(1.0), new);
+		// Halfway, both are gone: the corner is empty.
+		assert_eq!(frame(0.5).get_pixel(0, 0)[3], 0);
+	}
+
+	#[test]
+	fn slide_goes_from_old_to_new_icon() {
+		let old = RgbaImage::from_pixel(ICON_SIZE, ICON_SIZE, Rgba([255, 0, 0, 255]));
+		let new = RgbaImage::from_pixel(ICON_SIZE, ICON_SIZE, Rgba([0, 0, 255, 255]));
+		for vertical in [false, true] {
+			let frame = |t| from_data_url(&slide_frame(&old, &new, t, vertical)).unwrap();
+			assert_eq!(frame(0.0), old);
+			assert_eq!(frame(1.0), new);
+			let middle = frame(0.5);
+			let last = ICON_SIZE - 1;
+			let (start, end) = if vertical {
+				((0, 0), (0, last))
+			} else {
+				((0, 0), (last, 0))
+			};
+			assert_eq!(middle.get_pixel(start.0, start.1), &Rgba([255, 0, 0, 255]));
+			assert_eq!(middle.get_pixel(end.0, end.1), &Rgba([0, 0, 255, 255]));
+		}
+	}
 
 	#[test]
 	fn gzipped_svg_is_rendered() {

@@ -1,4 +1,5 @@
 mod action;
+mod animation;
 mod audio;
 mod config;
 mod dial;
