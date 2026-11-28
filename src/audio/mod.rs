@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod unsupported;
 #[cfg(target_os = "windows")]
 mod windows;
@@ -59,7 +61,7 @@ pub struct IconHint {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputDevice {
-	/// Backend-specific identifier (PulseAudio sink name, Windows endpoint id).
+	/// Backend-specific identifier (PulseAudio sink name, Windows endpoint id, Core Audio device UID).
 	pub id: String,
 	/// Human-readable name shown on the LCD.
 	pub name: String,
@@ -71,7 +73,10 @@ pub enum AudioError {
 	/// The mixer cannot be reached at all (e.g. no PulseAudio socket inside the Flatpak sandbox).
 	Unavailable(String),
 	/// The platform has no per-application mixer support.
-	#[cfg_attr(any(target_os = "linux", target_os = "windows"), allow(dead_code))]
+	#[cfg_attr(
+		any(target_os = "linux", target_os = "windows", target_os = "macos"),
+		allow(dead_code)
+	)]
 	Unsupported,
 	/// The requested app or device does not exist (anymore).
 	NotFound,
@@ -126,7 +131,9 @@ pub fn backend() -> Arc<dyn AudioBackend> {
 	return Arc::new(linux::PulseBackend::new());
 	#[cfg(target_os = "windows")]
 	return Arc::new(windows::WasapiBackend::new());
-	#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+	#[cfg(target_os = "macos")]
+	return Arc::new(macos::CoreAudioBackend::new());
+	#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 	return Arc::new(unsupported::UnsupportedBackend);
 }
 

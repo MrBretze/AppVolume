@@ -1,7 +1,4 @@
-//! Fallback for platforms without a per-application mixer backend yet (macOS).
-//!
-//! macOS has no public API to change another application's volume. A future backend
-//! could use Core Audio process taps (macOS 14.2+) or a virtual audio driver.
+//! Fallback for platforms without a mixer backend (neither Linux, Windows nor macOS).
 
 use super::{AppStream, AudioBackend, AudioError, AudioResult, OutputDevice, Volume};
 

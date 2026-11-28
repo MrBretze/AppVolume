@@ -24,11 +24,12 @@ universal executable). OpenDeck picks the right one.
 | Linux x86_64 | Tested with OpenDeck (Flatpak) on KDE Plasma, PipeWire |
 | Linux ARM64 | Built and unit-tested automatically, not tried on a real machine |
 | Windows 10 / 11 | Built and unit-tested automatically, not tried yet |
-| macOS | Builds, but per-application volume is not supported (see below) |
+| macOS | Output devices only (see below). Built and unit-tested automatically, not tried yet |
 
 ## Usage
 
-Drag the **App volume** action onto a dial. Each dial controls one application.
+Drag the **App volume** action onto a dial. Each dial controls one application (on macOS,
+one output device: see [Platform support](#platform-support)).
 
 **Volume mode** (default)
 
@@ -108,7 +109,16 @@ about 11 characters.
 | --- | --- | --- | --- |
 | Linux | ✅ | ✅ | PipeWire (via `pipewire-pulse`) or PulseAudio. Up to 150 %. |
 | Windows 10/11 | ✅ | ✅ | WASAPI sessions. Output routing uses the same undocumented API as Windows' *App volume and device preferences* page. Max 100 %. |
-| macOS | ❌ | ❌ | macOS has no public API for another app's volume. The dial shows "Not supported". |
+| macOS | Devices only | Default output | Core Audio. macOS has no public API for another app's volume, so a dial controls an output device instead (see below). Max 100 %. |
+
+On macOS the dial's list holds **System**, which follows the default output device (its
+output mode changes the default output), then each output device that has a volume
+control, for a dial that always controls the same device. Devices without a volume control
+(HDMI, AirPlay…) can still be chosen as the default output. Per-application volume would
+need Core Audio process taps (macOS 14.2+) or a virtual audio driver.
+
+App icons come from the desktop's icon theme on Linux and from each executable on Windows.
+On macOS every entry shows the plugin's generic icon.
 
 ## Linux: OpenDeck Flatpak permissions
 
@@ -176,6 +186,7 @@ settings to log every dial event; they include application names, so share them 
   `flatpak-spawn --host`: one fixed script that lists the `.desktop` files and hicolor icons
   of Flatpak apps (`/var/lib/flatpak/exports` and `~/.local/share/flatpak/exports`), and
   `cat` on icon files from that list only.
+- On macOS it only uses Core Audio: it reads no file and runs no command.
 - On Windows, output routing calls an undocumented Windows API (see [Platform
   support](#platform-support)).
 
