@@ -43,7 +43,7 @@
 		"appSwitchEffect.crossfade": "Fondu enchaîné",
 		"appSwitchEffect.slideLeft": "Glisser à gauche",
 		"appSwitchEffect.slideUp": "Glisser vers le haut",
-		"hint.dial": "Tourner : volume. Maintenir : choix de la sortie audio.",
+		"hint.dial": "Tourner : volume. Maintenir : choix de la sortie audio. Toucher l'écran revient à appuyer sur la molette.",
 		"volumeStep": "Pas du volume",
 		"fineStep": "Pas fin (molette enfoncée)",
 		"maxVolume": "Volume maximum",

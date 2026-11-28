@@ -136,6 +136,21 @@ impl Action for AppVolumeAction {
 		Ok(())
 	}
 
+	async fn touch_tap(
+		&self,
+		instance: &Instance,
+		_settings: &Self::Settings,
+		position: (u16, u16),
+		hold: bool,
+	) -> OpenActionResult<()> {
+		log::debug!(
+			"Dial {} touch at {position:?} hold={hold}",
+			instance.instance_id
+		);
+		dial::on_touch(instance, hold).await;
+		Ok(())
+	}
+
 	async fn did_receive_settings(
 		&self,
 		instance: &Instance,

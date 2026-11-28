@@ -311,6 +311,29 @@ pub async fn on_up(instance: &Instance) {
 	}
 }
 
+/// A tap on the dial's part of the touch strip: a short tap acts as a click, a held one
+/// as a long press.
+pub async fn on_touch(instance: &Instance, hold: bool) {
+	let cancelled_confirmation =
+		PLUGIN
+			.dials
+			.get_mut(&instance.instance_id)
+			.is_some_and(|mut dial| {
+				dial.last_input = Instant::now();
+				dial.confirm.take().is_some()
+			});
+	if cancelled_confirmation {
+		// Like the dial: input first ends the "output changed" screen.
+		state::redraw(instance).await;
+		return;
+	}
+	if hold {
+		on_long_press(instance).await;
+	} else {
+		on_click(instance).await;
+	}
+}
+
 async fn on_click(instance: &Instance) {
 	let (mode, click) = match PLUGIN.dials.get(&instance.instance_id) {
 		Some(dial) => (dial.mode, dial.click),

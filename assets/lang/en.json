@@ -43,7 +43,7 @@
 		"appSwitchEffect.crossfade": "Crossfade",
 		"appSwitchEffect.slideLeft": "Slide left",
 		"appSwitchEffect.slideUp": "Slide up",
-		"hint.dial": "Turn: volume. Hold: choose the output device.",
+		"hint.dial": "Turn: volume. Hold: choose the output device. Tapping the screen works like pressing the dial.",
 		"volumeStep": "Volume step",
 		"fineStep": "Fine step (dial held)",
 		"maxVolume": "Maximum volume",

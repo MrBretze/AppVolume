@@ -15,7 +15,8 @@ use openaction::*;
 
 /// Fallback refresh period, for changes the backend does not report (and for Windows).
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-/// Resend every dial's whole screen this often, in case the host lost it.
+/// Resend every dial's whole screen this often, in case the host lost it without an event
+/// (device reconnections and wake-ups are handled as they happen).
 const FULL_REDRAW_INTERVAL: Duration = Duration::from_secs(30);
 /// Wait this long after a change event so bursts of events cause one refresh.
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(50);
@@ -58,8 +59,16 @@ fn print_diagnostics() {
 	}
 }
 
-/// Plugin-wide events: the global settings edited in the property inspector.
+/// Plugin-wide events: the global settings edited in the property inspector, and the
+/// moments the host may have lost what the dials show.
 struct GlobalHandler;
+
+/// Re-read the mixer and send every dial's whole screen again.
+async fn resync() {
+	state::refresh().await;
+	state::forget_all_sent();
+	state::redraw_all().await;
+}
 
 #[async_trait]
 impl global_events::GlobalEventHandler for GlobalHandler {
@@ -75,6 +84,25 @@ impl global_events::GlobalEventHandler for GlobalHandler {
 		// Language or maximum volume may have changed: send every screen again.
 		state::forget_all_sent();
 		state::redraw_all().await;
+		Ok(())
+	}
+
+	async fn device_did_connect(
+		&self,
+		_event: global_events::DeviceDidConnectEvent,
+	) -> OpenActionResult<()> {
+		log::info!("Device connected: sending every screen again");
+		resync().await;
+		Ok(())
+	}
+
+	async fn system_did_wake_up(
+		&self,
+		_event: global_events::SystemDidWakeUpEvent,
+	) -> OpenActionResult<()> {
+		// The audio server may have restarted while the computer slept.
+		log::info!("System woke up: sending every screen again");
+		resync().await;
 		Ok(())
 	}
 }
