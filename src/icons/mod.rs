@@ -7,6 +7,8 @@ use image::{Rgba, RgbaImage, imageops};
 use resvg::{tiny_skia, usvg};
 
 #[cfg(target_os = "linux")]
+mod host;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
@@ -76,7 +78,7 @@ pub fn icon_file(_hint: &IconHint) -> Option<std::path::PathBuf> {
 fn find_icon(hint: &IconHint) -> Option<String> {
 	let path = linux::find_icon_file(&hint.names)?;
 	log::debug!("Icon for {:?}: {}", hint.names, path.display());
-	let bytes = std::fs::read(&path).ok()?;
+	let bytes = linux::read_icon_file(&path)?;
 	let is_svg = path
 		.extension()
 		.is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));

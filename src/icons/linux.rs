@@ -2,13 +2,14 @@
 //!
 //! Icons are looked up the way the desktop does it (icon theme specification): in the
 //! current theme, then in the themes it inherits from, then in hicolor. Inside the
-//! OpenDeck Flatpak the host's directories are visible under `/run/host`.
+//! OpenDeck Flatpak the host's directories are visible under `/run/host`, except those of
+//! Flatpak apps, which [`super::host`] reads on the host.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use super::ICON_SIZE;
+use super::{ICON_SIZE, host};
 
 /// Fallback theme of every theme (icon theme specification).
 const HICOLOR: &str = "hicolor";
@@ -32,11 +33,6 @@ struct DesktopIcons {
 }
 
 pub fn find_icon_file(names: &[String]) -> Option<PathBuf> {
-	// Every name in the desktop's themes first, then in the other installed themes.
-	search(names, lookup).or_else(|| search(names, lookup_other_themes))
-}
-
-fn search(names: &[String], lookup: fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
 	let found = |map: &HashMap<String, String>, name: &str| {
 		map.get(&name.to_lowercase()).and_then(|i| lookup(i))
 	};
@@ -50,13 +46,18 @@ fn search(names: &[String], lookup: fn(&str) -> Option<PathBuf>) -> Option<PathB
 		.find_map(|name| found(&DESKTOP_ICONS.by_exec, name))
 }
 
+/// Contents of a file returned by [`find_icon_file`], wherever it is.
+pub fn read_icon_file(path: &Path) -> Option<Vec<u8>> {
+	std::fs::read(path).ok().or_else(|| host::read(path))
+}
+
 /// Resolve an icon name (or absolute path) to a PNG/SVG file, as the desktop would.
 fn lookup(name: &str) -> Option<PathBuf> {
 	if name.starts_with('/') {
 		let path = Path::new(name);
 		return path.is_file().then(|| path.to_path_buf());
 	}
-	if !is_icon_name(name) {
+	if name.is_empty() || name.contains('/') {
 		return None;
 	}
 	THEMES
@@ -72,38 +73,6 @@ fn lookup(name: &str) -> Option<PathBuf> {
 		})
 }
 
-/// Another theme's picture of the app still beats the generic icon: inside the Flatpak,
-/// the icons that Flatpak apps install are out of reach.
-fn lookup_other_themes(name: &str) -> Option<PathBuf> {
-	if !is_icon_name(name) {
-		return None;
-	}
-	OTHER_THEMES.iter().find_map(|theme| theme.find(name))
-}
-
-fn is_icon_name(name: &str) -> bool {
-	!name.is_empty() && !name.contains('/')
-}
-
-/// Installed themes outside [`THEMES`], by name.
-static OTHER_THEMES: LazyLock<Vec<Theme>> = LazyLock::new(|| {
-	let mut names: Vec<String> = DATA_DIRS
-		.iter()
-		.map(|d| d.join("icons"))
-		.filter_map(|dir| std::fs::read_dir(dir).ok())
-		.flat_map(|entries| entries.flatten())
-		.filter_map(|entry| entry.file_name().into_string().ok())
-		.filter(|name| !THEMES.iter().any(|t| &t.name == name))
-		.collect();
-	names.sort_unstable();
-	names.dedup();
-	names
-		.iter()
-		.filter_map(|name| load_theme(name).map(|(theme, _)| theme))
-		.filter(|theme| !theme.dirs.is_empty())
-		.collect()
-});
-
 /// One icon theme: its directories in every base directory where it is installed.
 struct Theme {
 	name: String,
@@ -115,6 +84,15 @@ struct Theme {
 
 impl Theme {
 	fn find(&self, name: &str) -> Option<PathBuf> {
+		self.find_local(name).or_else(|| {
+			// Flatpak apps install their icons in hicolor.
+			(self.name == HICOLOR)
+				.then(|| host::HOST.find(name, &self.dirs))
+				.flatten()
+		})
+	}
+
+	fn find_local(&self, name: &str) -> Option<PathBuf> {
 		self.dirs.iter().find_map(|dir| {
 			self.roots.iter().find_map(|root| {
 				["svg", "svgz", "png"]
@@ -378,6 +356,10 @@ fn data_dirs() -> Vec<PathBuf> {
 
 fn index_desktop_files() -> DesktopIcons {
 	let mut map = DesktopIcons::default();
+	// Flatpak apps read on the host first, so that the sandbox's own files win.
+	for (path, contents) in &host::HOST.desktop_files {
+		index_desktop_entry(path, contents, &mut map);
+	}
 	// Reverse order so that more specific directories (user, flatpak) win.
 	for base in DATA_DIRS.iter().rev() {
 		let Ok(entries) = std::fs::read_dir(base.join("applications")) else {

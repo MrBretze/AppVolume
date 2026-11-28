@@ -26,12 +26,12 @@ fn print_diagnostics() {
 		Ok(apps) if apps.is_empty() => println!("No application is playing audio."),
 		Ok(apps) => {
 			for app in apps {
-				let icon = match icons::icon_file(&app.icon) {
-					Some(path) => format!("icon {}", path.display()),
-					None if icons::app_icon(&app.icon) == icons::fallback_icon() => {
-						"no icon found".to_owned()
-					}
-					None => "icon found".to_owned(),
+				let rendered = icons::app_icon(&app.icon) != icons::fallback_icon();
+				let icon = match (icons::icon_file(&app.icon), rendered) {
+					(Some(path), true) => format!("icon {}", path.display()),
+					(Some(path), false) => format!("icon {} (unreadable)", path.display()),
+					(None, true) => "icon found".to_owned(),
+					(None, false) => "no icon found".to_owned(),
 				};
 				println!(
 					"{} [{}]: {:.0}%{}, output {}, {icon} (tried {:?}), reports {:?}",
