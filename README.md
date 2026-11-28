@@ -1,9 +1,10 @@
 # App Volume
 
-An [OpenDeck](https://github.com/nekename/OpenDeck) plugin (OpenAction API) that turns each
-Stream Deck+ dial into a per-application volume mixer.
+An [OpenDeck](https://github.com/nekename/OpenDeck) plugin that turns each Stream Deck+ dial
+into a per-application volume mixer. Built on the [OpenAction API](https://openaction.amankhanna.me/)
+with the [`openaction`](https://crates.io/crates/openaction) crate.
 
-![LCD preview](docs/preview.png)
+![Demo: volume, app switch effects, mute and output change on a Stream Deck+](docs/demo.gif)
 
 > **Alpha.** Tested on Linux (OpenDeck Flatpak, PipeWire, KDE Plasma) with a Stream Deck+.
 > Expect rough edges.
@@ -34,12 +35,22 @@ Drag the **App volume** action onto a dial. Each dial controls one application.
 | Input | Effect |
 | --- | --- |
 | Turn | Volume ±5 % (±1 % while the dial is held down) |
-| Click | Next application that is playing audio |
+| Click | Next application that is playing audio (or mute / unmute, see [Settings](#settings)) |
 | Hold (0.5 s) | Enter output mode |
 
+Tapping the dial's part of the touch screen works like a click, and holding it like a long
+press.
+
 The LCD shows the app icon, its name, the volume and a bar. On Linux the volume goes up to
-150 %; the part above 100 % is drawn in red. A dial keeps its app across restarts: if the app
-is not playing, the dial shows "Not playing" until it plays again.
+150 %; the part above 100 % is drawn in red. A muted app's icon and bar are dimmed. A dial
+keeps its app across restarts: if the app is not playing, the dial shows "Not playing" until
+it plays again.
+
+Changes are animated: the bar glides to the new volume, screens fade into each other, and
+switching apps plays the dial's effect (zoom, crossfade, slide left or slide up).
+
+In OpenDeck's window, each dial shows the plugin's ring around the icon of its app; the ring
+fills with the app's volume (one turn is 100 %, the extra goes round again in red).
 
 **Output mode**
 
@@ -50,6 +61,7 @@ is not playing, the dial shows "Not playing" until it plays again.
 | Hold (0.5 s) | Cancel, back to volume mode |
 
 Output mode closes by itself after 30 s without input (each dial turn restarts the countdown).
+After a move, a green check confirms it.
 
 ## Settings
 
@@ -111,6 +123,11 @@ Icons follow the desktop's icon theme (KDE's, or the GTK `gtk-icon-theme-name` s
 then the themes it inherits from, then hicolor, as the taskbar does. The theme is read when
 the plugin starts: restart OpenDeck after changing it.
 
+The icons of apps installed with Flatpak (Discord, Spotify from Flathub…) are outside the
+OpenDeck sandbox. The plugin reads them on the host with `flatpak-spawn --host`, which the
+OpenDeck Flatpak allows, so no extra permission is needed (see [Privacy and
+security](#privacy-and-security)).
+
 ## Building
 
 Requires a stable Rust toolchain.
@@ -126,6 +143,11 @@ older glibc than the host) and copies `assets/` plus the binary to
 `~/.var/app/me.amankhanna.opendeck/config/opendeck/plugins/com.mrbretzel.appvolume.sdPlugin`
 (or `~/.config/opendeck/plugins/…` for a native OpenDeck). Restart OpenDeck afterwards.
 
+The plugin is a single Rust binary using the [`openaction`](https://crates.io/crates/openaction)
+crate for the [OpenAction API](https://openaction.amankhanna.me/): dial and touch events,
+settings, the property inspector, LCD feedback with custom layouts (`assets/layouts/`) and
+the action image.
+
 `.github/workflows/release.yml` tests and builds every platform on each push. Pushing a
 `v*` tag that matches `Version` in `assets/manifest.json` attaches `AppVolume-<version>.zip`
 to the GitHub release of that tag.
@@ -139,7 +161,23 @@ lookups it sees. To check from inside the OpenDeck sandbox:
 flatpak run --command=$HOME/.var/app/me.amankhanna.opendeck/config/opendeck/plugins/com.mrbretzel.appvolume.sdPlugin/appvolume-x86_64-unknown-linux-gnu me.amankhanna.opendeck --list
 ```
 
-OpenDeck writes the plugin's log to `plugin.log` in the plugin folder.
+OpenDeck writes the plugin's log to
+`~/.var/app/me.amankhanna.opendeck/data/opendeck/logs/plugins/com.mrbretzel.appvolume.sdPlugin.log`
+(Flatpak) or `~/.local/share/opendeck/logs/plugins/…` (native). Turn on **Debug logs** in the
+settings to log every dial event; they include application names, so share them with care.
+
+## Privacy and security
+
+- The plugin talks only to OpenDeck (local WebSocket) and to the audio server. It makes no
+  network request.
+- It reads the desktop's icon theme, `.desktop` files and icon files to show app icons.
+  Icon files larger than 4 MiB or images larger than 4096 px are ignored.
+- Inside the OpenDeck Flatpak, it runs two kinds of commands on the host with
+  `flatpak-spawn --host`: one fixed script that lists the `.desktop` files and hicolor icons
+  of Flatpak apps (`/var/lib/flatpak/exports` and `~/.local/share/flatpak/exports`), and
+  `cat` on icon files from that list only.
+- On Windows, output routing calls an undocumented Windows API (see [Platform
+  support](#platform-support)).
 
 ## License
 
