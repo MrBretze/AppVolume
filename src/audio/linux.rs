@@ -416,22 +416,21 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 		};
 	}
 
-	let names = [
-		prop(props, Prop::ApplicationIconName),
-		prop_raw(props, "pipewire.access.portal.app_id"),
-		prop(props, Prop::ApplicationId),
-		binary.clone(),
-		app_name.map(|n| n.to_lowercase()),
-		Some(key.clone()),
-	]
-	.into_iter()
-	.flatten()
-	.fold(Vec::new(), |mut acc, n| {
-		if !acc.contains(&n) {
-			acc.push(n);
-		}
-		acc
-	});
+	let icon_name = prop(props, Prop::ApplicationIconName);
+	let generic_icon = icon_name.as_deref().is_some_and(is_generic_icon);
+	let names = icon_candidates(
+		[
+			// The Flatpak app id names the app's own .desktop file and icon, as the
+			// taskbar uses them: it wins over the icon name the app reports.
+			prop_raw(props, "pipewire.access.portal.app_id"),
+			prop(props, Prop::ApplicationId),
+			icon_name.clone().filter(|_| !generic_icon),
+			binary.clone(),
+			app_name.map(|n| n.to_lowercase()),
+			Some(key.clone()),
+		],
+		icon_name.filter(|_| generic_icon),
+	);
 
 	AppStream {
 		key,
@@ -445,6 +444,36 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 		output_id,
 		reported,
 	}
+}
+
+/// Icon names in order, without repeats; `fallback` (a generic icon) comes last.
+fn icon_candidates(
+	names: impl IntoIterator<Item = Option<String>>,
+	fallback: Option<String>,
+) -> Vec<String> {
+	names
+		.into_iter()
+		.chain([fallback])
+		.flatten()
+		.fold(Vec::new(), |mut acc, n| {
+			if !acc.contains(&n) {
+				acc.push(n);
+			}
+			acc
+		})
+}
+
+/// A category icon rather than the app's own (Moonlight reports "applications-games",
+/// SDL apps often "audio-x-generic").
+fn is_generic_icon(name: &str) -> bool {
+	const PREFIXES: &[&str] = &[
+		"applications-",
+		"audio-",
+		"multimedia-",
+		"media-",
+		"preferences-",
+	];
+	PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 fn average_volume(stream: &SinkInputInfo) -> Volume {
@@ -472,5 +501,35 @@ fn capitalize(s: &str) -> String {
 	match chars.next() {
 		Some(first) => first.to_uppercase().chain(chars).collect(),
 		None => String::new(),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn generic_icon_names_come_last() {
+		let some = |s: &str| Some(s.to_owned());
+		// Moonlight: the reported icon is a category icon.
+		assert_eq!(
+			icon_candidates(
+				[
+					some("com.moonlight_stream.Moonlight"),
+					None,
+					some("moonlight")
+				],
+				some("applications-games"),
+			),
+			[
+				"com.moonlight_stream.Moonlight",
+				"moonlight",
+				"applications-games"
+			]
+		);
+		assert!(is_generic_icon("applications-games"));
+		assert!(is_generic_icon("audio-x-generic"));
+		assert!(!is_generic_icon("firefox"));
+		assert!(!is_generic_icon("org.kde.elisa"));
 	}
 }
