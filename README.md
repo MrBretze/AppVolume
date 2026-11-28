@@ -118,7 +118,9 @@ control, for a dial that always controls the same device. Devices without a volu
 need Core Audio process taps (macOS 14.2+) or a virtual audio driver.
 
 App icons come from the desktop's icon theme on Linux and from each executable on Windows.
-On macOS every entry shows the plugin's generic icon.
+On macOS each entry shows the kind of device: speakers, headphones (Bluetooth, or the
+built-in output when headphones are plugged in), display (HDMI, DisplayPort), AirPlay or
+virtual. System shows the icon of the current default output.
 
 ## Linux: OpenDeck Flatpak permissions
 

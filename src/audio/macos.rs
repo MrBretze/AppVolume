@@ -6,6 +6,9 @@
 //! - one entry per output device that has a volume control (key `device:<UID>`), for a
 //!   dial that always controls the same device.
 //!
+//! Each entry's icon shows the kind of device (speakers, headphones, display, AirPlay,
+//! virtual), from its transport type, the built-in output's data source and its name.
+//!
 //! Per-application volume would need Core Audio process taps (macOS 14.2+) or a virtual
 //! audio driver.
 
@@ -23,9 +26,14 @@ use objc2_core_audio::{
 	AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
 	AudioObjectHasProperty, AudioObjectID, AudioObjectIsPropertySettable,
 	AudioObjectPropertyAddress, AudioObjectPropertyElement, AudioObjectPropertyScope,
-	AudioObjectPropertySelector, AudioObjectSetPropertyData, kAudioDevicePropertyDeviceUID,
-	kAudioDevicePropertyMute, kAudioDevicePropertyPreferredChannelsForStereo,
-	kAudioDevicePropertyStreams, kAudioDevicePropertyVolumeScalar,
+	AudioObjectPropertySelector, AudioObjectSetPropertyData, kAudioDevicePropertyDataSource,
+	kAudioDevicePropertyDeviceUID, kAudioDevicePropertyMute,
+	kAudioDevicePropertyPreferredChannelsForStereo, kAudioDevicePropertyStreams,
+	kAudioDevicePropertyTransportType, kAudioDevicePropertyVolumeScalar,
+	kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeAirPlay,
+	kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+	kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeDisplayPort,
+	kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeVirtual,
 	kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
 	kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
 	kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
@@ -41,6 +49,55 @@ const DEVICE_PREFIX: &str = "device:";
 const PROPERTY_RUN_LOOP: AudioObjectPropertySelector = 0x726e_6c70;
 
 const SYSTEM_OBJECT: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
+
+/// Data source of the built-in output when headphones are plugged in ('hdpn').
+const DATA_SOURCE_HEADPHONES: u32 = 0x6864_706e;
+
+/// Words in a device name that say it is worn (USB headsets, AirPods over Bluetooth…).
+const HEADPHONE_WORDS: &[&str] = &[
+	"headphone",
+	"headset",
+	"airpods",
+	"buds",
+	"casque",
+	"écouteur",
+	"ecouteur",
+];
+
+/// Words in a Bluetooth device name that say it is a loudspeaker, not headphones.
+const SPEAKER_WORDS: &[&str] = &[
+	"speaker",
+	"enceinte",
+	"soundlink",
+	"homepod",
+	"boom",
+	"soundbar",
+];
+
+/// [`crate::icons::DEVICE_ICONS`] name for a device.
+// Core Audio constants keep their C names.
+#[allow(non_upper_case_globals)]
+fn device_icon(transport: u32, data_source: Option<u32>, name: &str) -> &'static str {
+	let name = name.to_lowercase();
+	let says = |words: &[&str]| words.iter().any(|word| name.contains(word));
+	match transport {
+		kAudioDeviceTransportTypeHDMI | kAudioDeviceTransportTypeDisplayPort => "device-display",
+		kAudioDeviceTransportTypeAirPlay => "device-airplay",
+		kAudioDeviceTransportTypeVirtual | kAudioDeviceTransportTypeAggregate => "device-virtual",
+		kAudioDeviceTransportTypeBluetooth | kAudioDeviceTransportTypeBluetoothLE => {
+			if says(SPEAKER_WORDS) {
+				"device-speakers"
+			} else {
+				"device-headphones"
+			}
+		}
+		kAudioDeviceTransportTypeBuiltIn if data_source == Some(DATA_SOURCE_HEADPHONES) => {
+			"device-headphones"
+		}
+		_ if says(HEADPHONE_WORDS) => "device-headphones",
+		_ => "device-speakers",
+	}
+}
 
 fn address(
 	selector: AudioObjectPropertySelector,
@@ -283,11 +340,27 @@ impl Device {
 		Ok(())
 	}
 
+	fn icon(&self) -> &'static str {
+		let transport = get::<u32>(self.id, global(kAudioDevicePropertyTransportType)).unwrap_or(0);
+		let data_source = get::<u32>(
+			self.id,
+			output(
+				kAudioDevicePropertyDataSource,
+				kAudioObjectPropertyElementMain,
+			),
+		);
+		device_icon(transport, data_source, &self.name)
+	}
+
 	fn stream(&self, key: String, name: String) -> AppStream {
 		AppStream {
 			key,
 			name,
-			icon: IconHint::default(),
+			icon: IconHint {
+				names: vec![self.icon().to_owned()],
+				exe_path: None,
+				may_change: true,
+			},
 			volume: self.volume().unwrap_or(1.0),
 			muted: self.muted(),
 			output_id: Some(self.uid.clone()),
@@ -373,7 +446,7 @@ impl CoreAudioBackend {
 		}
 	}
 
-	/// Watch the volume and mute of every listed device. Devices that appear later are
+	/// Watch the volume, mute and data source (headphones plugged in) of every listed device. Devices that appear later are
 	/// picked up on the next refresh; removed devices keep a harmless listener.
 	fn listen_to_devices(&self, devices: &[Device]) {
 		for device in devices {
@@ -381,6 +454,13 @@ impl CoreAudioBackend {
 				for element in controls(device.id, selector) {
 					self.listen(device.id, output(selector, element));
 				}
+			}
+			let data_source = output(
+				kAudioDevicePropertyDataSource,
+				kAudioObjectPropertyElementMain,
+			);
+			if has(device.id, data_source) {
+				self.listen(device.id, data_source);
 			}
 		}
 	}
@@ -494,6 +574,50 @@ impl AudioBackend for CoreAudioBackend {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn picks_device_icons() {
+		assert_eq!(
+			device_icon(kAudioDeviceTransportTypeHDMI, None, "LG UltraFine"),
+			"device-display"
+		);
+		assert_eq!(
+			device_icon(kAudioDeviceTransportTypeBluetooth, None, "AirPods Pro"),
+			"device-headphones"
+		);
+		assert_eq!(
+			device_icon(kAudioDeviceTransportTypeBluetooth, None, "JBL Boombox 3"),
+			"device-speakers"
+		);
+		assert_eq!(
+			device_icon(
+				kAudioDeviceTransportTypeBuiltIn,
+				Some(DATA_SOURCE_HEADPHONES),
+				"MacBook Pro Speakers"
+			),
+			"device-headphones"
+		);
+		assert_eq!(
+			device_icon(
+				kAudioDeviceTransportTypeBuiltIn,
+				None,
+				"MacBook Pro Speakers"
+			),
+			"device-speakers"
+		);
+		assert_eq!(device_icon(0, None, "USB Headset"), "device-headphones");
+		assert_eq!(
+			device_icon(kAudioDeviceTransportTypeVirtual, None, "BlackHole 2ch"),
+			"device-virtual"
+		);
+		for icon in ["device-display", "device-airplay", "device-virtual"] {
+			assert!(
+				crate::icons::DEVICE_ICONS
+					.iter()
+					.any(|(name, _)| *name == icon)
+			);
+		}
+	}
 
 	#[test]
 	fn formats_four_char_codes() {

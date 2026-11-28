@@ -112,6 +112,7 @@ impl AudioBackend for WasapiBackend {
 					icon: IconHint {
 						names: Vec::new(),
 						exe_path: s.exe.clone(),
+						may_change: false,
 					},
 					volume,
 					muted,

@@ -2,7 +2,7 @@
 //! code that turns them into LCD feedback.
 
 use crate::animation;
-use crate::audio::{self, AppStream, AudioBackend, AudioError, OutputDevice, Volume};
+use crate::audio::{self, AppStream, AudioBackend, AudioError, IconHint, OutputDevice, Volume};
 use crate::dial::{Dial, Mode};
 use crate::i18n::t;
 use crate::icons;
@@ -33,6 +33,9 @@ pub struct Plugin {
 	pub dials: DashMap<InstanceId, Dial>,
 	/// App key → icon data URL.
 	icons: DashMap<String, String>,
+	/// App key → hint its icon was loaded from, for icons that may change
+	/// ([`IconHint::may_change`]).
+	icon_hints: DashMap<String, IconHint>,
 	fallback_icon: String,
 	/// Frames of the "output changed" animation, rendered once.
 	check_frames: Vec<String>,
@@ -69,6 +72,7 @@ impl Plugin {
 			snapshot: RwLock::default(),
 			dials: DashMap::new(),
 			icons: DashMap::new(),
+			icon_hints: DashMap::new(),
 			fallback_icon: icons::fallback_icon(),
 			check_frames: icons::check_frames(),
 			pending_volumes: DashMap::new(),
@@ -165,19 +169,28 @@ fn spawn_volume_writer(backend: Arc<dyn AudioBackend>) -> mpsc::Sender<(String, 
 	tx
 }
 
-/// Re-read the mixer and load icons of newly seen apps.
+/// Re-read the mixer and load icons of newly seen apps (and of apps whose changing icon
+/// changed).
 pub async fn refresh() {
 	let backend = PLUGIN.backend.clone();
 	let known_icons: HashSet<String> = PLUGIN.icons.iter().map(|e| e.key().clone()).collect();
+	let known_hints: HashMap<String, IconHint> = PLUGIN
+		.icon_hints
+		.iter()
+		.map(|e| (e.key().clone(), e.value().clone()))
+		.collect();
 	let result = tokio::task::spawn_blocking(move || {
 		crate::names::reload_if_changed();
 		let apps = backend.apps();
 		let outputs = backend.outputs();
-		let new_icons: HashMap<String, String> = match &apps {
+		let new_icons: HashMap<String, (IconHint, String)> = match &apps {
 			Ok(apps) => apps
 				.iter()
-				.filter(|a| !known_icons.contains(&a.key))
-				.map(|a| (a.key.clone(), icons::app_icon(&a.icon)))
+				.filter(|a| {
+					!known_icons.contains(&a.key)
+						|| (a.icon.may_change && known_hints.get(&a.key) != Some(&a.icon))
+				})
+				.map(|a| (a.key.clone(), (a.icon.clone(), icons::app_icon(&a.icon))))
 				.collect(),
 			Err(_) => HashMap::new(),
 		};
@@ -189,8 +202,22 @@ pub async fn refresh() {
 		log::error!("Mixer refresh task panicked");
 		return;
 	};
-	for (key, icon) in new_icons {
-		PLUGIN.icons.insert(key, icon);
+	let mut replaced = false;
+	for (key, (hint, icon)) in new_icons {
+		if hint.may_change {
+			PLUGIN.icon_hints.insert(key.clone(), hint);
+		}
+		replaced |= PLUGIN
+			.icons
+			.insert(key, icon.clone())
+			.is_some_and(|old| old != icon);
+	}
+	if replaced {
+		// The LCD compares item values and picks the new icon up by itself; the image in
+		// OpenDeck's window is only compared by app and volume.
+		for mut dial in PLUGIN.dials.iter_mut() {
+			dial.sent_image = None;
+		}
 	}
 
 	let mut snapshot = PLUGIN.snapshot.write().unwrap_or_else(|e| e.into_inner());

@@ -57,6 +57,10 @@ pub struct IconHint {
 	pub names: Vec<String>,
 	/// Executable path (Windows: the icon is extracted from it).
 	pub exe_path: Option<PathBuf>,
+	/// The icon can change while the app key stays the same (macOS: System follows the
+	/// default device, a built-in output switches to headphones): reload it whenever the
+	/// hint changes. Other icons are loaded once per key.
+	pub may_change: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,6 +191,7 @@ mod tests {
 			icon: IconHint {
 				names: vec![key.into()],
 				exe_path: None,
+				may_change: false,
 			},
 			volume,
 			muted,

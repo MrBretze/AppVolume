@@ -408,6 +408,7 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 			icon: IconHint {
 				names: SYSTEM_ICON_NAMES.iter().map(|n| (*n).to_owned()).collect(),
 				exe_path: None,
+				may_change: false,
 			},
 			volume: average_volume(stream),
 			muted: stream.muted,
@@ -438,6 +439,7 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 		icon: IconHint {
 			names,
 			exe_path: None,
+			may_change: false,
 		},
 		volume: average_volume(stream),
 		muted: stream.muted,

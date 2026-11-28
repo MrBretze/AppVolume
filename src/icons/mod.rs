@@ -23,6 +23,31 @@ const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
 /// Shown when the app's icon cannot be found.
 const FALLBACK_SVG: &[u8] = include_bytes!("../../assets/icons/app-fallback.svg");
 
+/// Icons of output devices (macOS, where the dials control devices), by [`IconHint`] name.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const DEVICE_ICONS: &[(&str, &[u8])] = &[
+	(
+		"device-speakers",
+		include_bytes!("../../assets/icons/devices/speakers.svg"),
+	),
+	(
+		"device-headphones",
+		include_bytes!("../../assets/icons/devices/headphones.svg"),
+	),
+	(
+		"device-display",
+		include_bytes!("../../assets/icons/devices/display.svg"),
+	),
+	(
+		"device-airplay",
+		include_bytes!("../../assets/icons/devices/airplay.svg"),
+	),
+	(
+		"device-virtual",
+		include_bytes!("../../assets/icons/devices/virtual.svg"),
+	),
+];
+
 /// Find and render the icon of an app. Blocking (file system access).
 pub fn app_icon(hint: &IconHint) -> String {
 	find_icon(hint).unwrap_or_else(fallback_icon)
@@ -104,7 +129,18 @@ fn find_icon(hint: &IconHint) -> Option<String> {
 	Some(to_data_url(&fit(img, ICON_SIZE)))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+fn find_icon(hint: &IconHint) -> Option<String> {
+	let svg = hint.names.iter().find_map(|name| {
+		DEVICE_ICONS
+			.iter()
+			.find(|(icon, _)| icon == name)
+			.map(|(_, svg)| *svg)
+	})?;
+	rasterize_svg(svg, ICON_SIZE).map(|img| to_data_url(&img))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn find_icon(_hint: &IconHint) -> Option<String> {
 	None
 }
@@ -348,6 +384,16 @@ fn to_data_url(img: &RgbaImage) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn device_icons_render() {
+		for (name, svg) in DEVICE_ICONS {
+			let icon = rasterize_svg(svg, ICON_SIZE).unwrap_or_else(|| panic!("{name}"));
+			// Not blank: the glyph is drawn over the background.
+			let center = icon.get_pixel(ICON_SIZE / 2, ICON_SIZE / 2);
+			assert!(icon.pixels().any(|p| p != center), "{name}");
+		}
+	}
 
 	#[test]
 	fn crossfade_goes_from_old_to_new_icon() {
