@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::{
 	OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::System::WinRT::RoGetActivationFactory;
-use windows::core::{GUID, HRESULT, HSTRING, IInspectable, IUnknown, Interface, PCWSTR, PWSTR};
+use windows::core::{GUID, HRESULT, HSTRING, IInspectable, IUnknown, Interface, PWSTR};
 
 pub struct WasapiBackend;
 
@@ -329,13 +329,16 @@ fn app_key(exe: Option<&Path>, pid: u32) -> String {
 /// `FileDescription` from the executable's version resource (e.g. "Google Chrome").
 fn file_description(exe: &Path) -> Option<String> {
 	let path = HSTRING::from(exe.as_os_str());
-	// SAFETY: buffers are sized by the API and outlive every pointer derived from them.
+	// SAFETY: the buffer is sized by the API and outlives every pointer derived from it.
+	// It is made of u32 so that the u16 values VerQueryValueW points to are aligned (the
+	// resource's blocks are 32-bit aligned from its start), and every read is bounded by
+	// the length the API returns.
 	unsafe {
 		let size = GetFileVersionInfoSizeW(&path, None);
 		if size == 0 {
 			return None;
 		}
-		let mut data = vec![0u8; size as usize];
+		let mut data = vec![0u32; (size as usize).div_ceil(4)];
 		GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()).ok()?;
 
 		// First language / code page pair of the resource.
@@ -350,8 +353,8 @@ fn file_description(exe: &Path) -> Option<String> {
 		if !ok.as_bool() || len < 4 {
 			return None;
 		}
-		let lang = *(ptr as *const u16);
-		let codepage = *(ptr as *const u16).add(1);
+		let lang = (ptr as *const u16).read_unaligned();
+		let codepage = (ptr as *const u16).add(1).read_unaligned();
 
 		let query = HSTRING::from(format!(
 			"\\StringFileInfo\\{lang:04x}{codepage:04x}\\FileDescription"
@@ -360,8 +363,10 @@ fn file_description(exe: &Path) -> Option<String> {
 		if !ok.as_bool() || len == 0 {
 			return None;
 		}
-		let text = PCWSTR(ptr as *const u16).to_string().ok()?;
-		let text = text.trim().to_owned();
+		// `len` counts UTF-16 units, the terminating NUL included.
+		let units = std::slice::from_raw_parts(ptr as *const u16, len as usize);
+		let text = String::from_utf16_lossy(units);
+		let text = text.trim_end_matches('\0').trim().to_owned();
 		(!text.is_empty()).then_some(text)
 	}
 }

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use super::{ICON_SIZE, host};
+use super::{ICON_SIZE, MAX_ICON_BYTES, host};
 
 /// Fallback theme of every theme (icon theme specification).
 const HICOLOR: &str = "hicolor";
@@ -48,14 +48,29 @@ pub fn find_icon_file(names: &[String]) -> Option<PathBuf> {
 
 /// Contents of a file returned by [`find_icon_file`], wherever it is.
 pub fn read_icon_file(path: &Path) -> Option<Vec<u8>> {
-	std::fs::read(path).ok().or_else(|| host::read(path))
+	match std::fs::metadata(path) {
+		Ok(meta) if meta.len() > MAX_ICON_BYTES => {
+			log::debug!("Icon {} is too large, ignored", path.display());
+			None
+		}
+		Ok(_) => std::fs::read(path).ok(),
+		Err(_) => host::read(path),
+	}
+}
+
+/// Icon file types the plugin can draw.
+pub fn is_icon_file(path: &Path) -> bool {
+	path.extension()
+		.and_then(|e| e.to_str())
+		.is_some_and(|e| ["png", "svg", "svgz"].contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// Resolve an icon name (or absolute path) to a PNG/SVG file, as the desktop would.
 fn lookup(name: &str) -> Option<PathBuf> {
 	if name.starts_with('/') {
+		// `Icon=` may name any file: only image files are read.
 		let path = Path::new(name);
-		return path.is_file().then(|| path.to_path_buf());
+		return (is_icon_file(path) && path.is_file()).then(|| path.to_path_buf());
 	}
 	if name.is_empty() || name.contains('/') {
 		return None;

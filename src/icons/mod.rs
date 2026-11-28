@@ -16,6 +16,10 @@ mod windows;
 /// Size of the `app_icon` pixmap in `assets/layouts/*.json`.
 pub const ICON_SIZE: u32 = 56;
 
+/// Icon files are read only up to this size: they come from other apps' files.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Shown when the app's icon cannot be found.
 const FALLBACK_SVG: &[u8] = include_bytes!("../../assets/icons/app-fallback.svg");
 
@@ -140,8 +144,16 @@ fn rasterize_svg(data: &[u8], size: u32) -> Option<RgbaImage> {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn rasterize_bitmap(data: &[u8], size: u32) -> Option<RgbaImage> {
-	let img = image::load_from_memory(data).ok()?.to_rgba8();
-	Some(fit(img, size))
+	// A small file can still claim huge dimensions: refuse them before decoding.
+	let mut limits = image::Limits::default();
+	limits.max_image_width = Some(4096);
+	limits.max_image_height = Some(4096);
+	limits.max_alloc = Some(64 * 1024 * 1024);
+	let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+		.with_guessed_format()
+		.ok()?;
+	reader.limits(limits);
+	Some(fit(reader.decode().ok()?.to_rgba8(), size))
 }
 
 /// Scale `img` to fit a `size`×`size` square, centered on a transparent background.
