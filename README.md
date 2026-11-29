@@ -6,7 +6,7 @@ applications, or an audio device (speakers, headphones, microphones). Built on t
 [OpenAction API](https://openaction.amankhanna.me/) with the
 [`openaction`](https://crates.io/crates/openaction) crate.
 
-![Demo: volume, app switch effects, mute and output change on a Stream Deck+](docs/demo.gif)
+![Demo on a Stream Deck+: a dial following the focused app, an application list, the default output switched to headphones, and the microphone muted](docs/demo.gif)
 
 > **Alpha.** Tested on Linux (OpenDeck Flatpak, PipeWire, KDE Plasma) with a Stream Deck+.
 > Expect rough edges.
