@@ -23,8 +23,8 @@ const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
 /// Shown when the app's icon cannot be found.
 const FALLBACK_SVG: &[u8] = include_bytes!("../../assets/icons/app-fallback.svg");
 
-/// Icons of output devices (macOS, where the dials control devices), by [`IconHint`] name.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Icons of output devices (Device mode), by [`IconHint`] name (see
+/// [`crate::audio::DeviceKind::icon_name`]).
 pub const DEVICE_ICONS: &[(&str, &[u8])] = &[
 	(
 		"device-speakers",
@@ -46,11 +46,28 @@ pub const DEVICE_ICONS: &[(&str, &[u8])] = &[
 		"device-virtual",
 		include_bytes!("../../assets/icons/devices/virtual.svg"),
 	),
+	(
+		"device-microphone",
+		include_bytes!("../../assets/icons/devices/microphone.svg"),
+	),
 ];
 
 /// Find and render the icon of an app. Blocking (file system access).
 pub fn app_icon(hint: &IconHint) -> String {
-	find_icon(hint).unwrap_or_else(fallback_icon)
+	device_icon(hint)
+		.or_else(|| find_icon(hint))
+		.unwrap_or_else(fallback_icon)
+}
+
+/// The embedded icon of an output device.
+fn device_icon(hint: &IconHint) -> Option<String> {
+	let svg = hint.names.iter().find_map(|name| {
+		DEVICE_ICONS
+			.iter()
+			.find(|(icon, _)| icon == name)
+			.map(|(_, svg)| *svg)
+	})?;
+	rasterize_svg(svg, ICON_SIZE).map(|img| to_data_url(&img))
 }
 
 /// Frames of the "output changed" animation: a green disc grows, then a check mark is drawn.
@@ -129,18 +146,7 @@ fn find_icon(hint: &IconHint) -> Option<String> {
 	Some(to_data_url(&fit(img, ICON_SIZE)))
 }
 
-#[cfg(target_os = "macos")]
-fn find_icon(hint: &IconHint) -> Option<String> {
-	let svg = hint.names.iter().find_map(|name| {
-		DEVICE_ICONS
-			.iter()
-			.find(|(icon, _)| icon == name)
-			.map(|(_, svg)| *svg)
-	})?;
-	rasterize_svg(svg, ICON_SIZE).map(|img| to_data_url(&img))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn find_icon(_hint: &IconHint) -> Option<String> {
 	None
 }
@@ -338,6 +344,41 @@ pub fn crossfade_frame(
 	to_data_url(&canvas)
 }
 
+/// Most icons a grid shows (4 × 4).
+pub const GRID_MAX: usize = 16;
+/// Space between the icons of a grid, in pixels.
+const GRID_GAP: u32 = 2;
+
+/// Several icons in one: side by side for two, then in a grid of ever smaller squares
+/// (2 × 2 up to 4, 3 × 3 up to 9, 4 × 4 up to [`GRID_MAX`]). A shorter last row is
+/// centred. `cells`: each icon and its opacity.
+pub fn grid(cells: &[(RgbaImage, f32)]) -> RgbaImage {
+	let cells = &cells[..cells.len().min(GRID_MAX)];
+	let mut canvas = RgbaImage::new(ICON_SIZE, ICON_SIZE);
+	if cells.is_empty() {
+		return canvas;
+	}
+	let count = cells.len() as u32;
+	let columns = (1..).find(|c| c * c >= count).unwrap_or(1);
+	let rows = count.div_ceil(columns);
+	let cell = (ICON_SIZE - GRID_GAP * (columns - 1)) / columns;
+	let span = |n: u32| n * cell + n.saturating_sub(1) * GRID_GAP;
+	let top = (ICON_SIZE - span(rows)) / 2;
+	for (row, chunk) in cells.chunks(columns as usize).enumerate() {
+		let left = (ICON_SIZE - span(chunk.len() as u32)) / 2;
+		for (column, (icon, opacity)) in chunk.iter().enumerate() {
+			let mut small = imageops::resize(icon, cell, cell, imageops::FilterType::Triangle);
+			for pixel in small.pixels_mut() {
+				pixel[3] = (f32::from(pixel[3]) * opacity.clamp(0.0, 1.0)).round() as u8;
+			}
+			let x = left + column as u32 * (cell + GRID_GAP);
+			let y = top + row as u32 * (cell + GRID_GAP);
+			imageops::overlay(&mut canvas, &small, i64::from(x), i64::from(y));
+		}
+	}
+	canvas
+}
+
 /// Smallest size of an icon while it zooms, as a share of [`ICON_SIZE`].
 const ZOOM_MIN: f32 = 0.6;
 
@@ -369,7 +410,7 @@ pub fn zoom_frame(old: &RgbaImage, new: &RgbaImage, t: f32) -> String {
 	to_data_url(&canvas)
 }
 
-fn to_data_url(img: &RgbaImage) -> String {
+pub fn to_data_url(img: &RgbaImage) -> String {
 	let mut png = Vec::new();
 	if let Err(error) = img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png) {
 		log::warn!("Could not encode icon: {error}");
@@ -384,6 +425,34 @@ fn to_data_url(img: &RgbaImage) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn grid_layouts() {
+		let red = (
+			RgbaImage::from_pixel(ICON_SIZE, ICON_SIZE, Rgba([255, 0, 0, 255])),
+			1.0,
+		);
+		let alpha_at = |img: &RgbaImage, x, y| img.get_pixel(x, y)[3];
+		// One icon fills the square.
+		let one = grid(std::slice::from_ref(&red));
+		assert_eq!(alpha_at(&one, 0, 0), 255);
+		// Two side by side, centred vertically: empty above and below.
+		let two = grid(&[red.clone(), red.clone()]);
+		assert_eq!(alpha_at(&two, 10, 2), 0);
+		assert_eq!(alpha_at(&two, 10, ICON_SIZE / 2), 255);
+		assert_eq!(
+			alpha_at(&two, ICON_SIZE / 2, ICON_SIZE / 2),
+			0,
+			"gap between them"
+		);
+		// Three: a 2 × 2 grid with the last one centred on its row.
+		let three = grid(&[red.clone(), red.clone(), red.clone()]);
+		assert_eq!(alpha_at(&three, 2, ICON_SIZE - 3), 0);
+		assert_eq!(alpha_at(&three, ICON_SIZE / 2, ICON_SIZE - 3), 255);
+		// Dimmed icons keep their place.
+		let dim = grid(&[red.clone(), (red.0.clone(), 0.4)]);
+		assert!(alpha_at(&dim, ICON_SIZE - 5, ICON_SIZE / 2) < 120);
+	}
 
 	#[test]
 	fn device_icons_render() {

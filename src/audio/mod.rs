@@ -14,11 +14,237 @@ mod macos;
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod unsupported;
 #[cfg(target_os = "windows")]
-mod windows;
+pub(crate) mod windows;
 
 /// [`AppStream::key`] shared by desktop-environment and system sounds, shown as "System".
 /// Which apps count as system is set in `app-names.json` (see [`crate::names`]).
 pub const SYSTEM_KEY: &str = "system";
+
+/// Playback or capture: which kind of audio device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+	/// Speakers, headphones…
+	Output,
+	/// Microphones.
+	Input,
+}
+
+impl Flow {
+	/// Prefix of the [`AppStream::key`] of a device entry; the device id follows.
+	fn prefix(self) -> &'static str {
+		match self {
+			Flow::Output => "output:",
+			Flow::Input => "input:",
+		}
+	}
+
+	/// Key of the entry that follows the default device.
+	pub fn default_key(self) -> &'static str {
+		match self {
+			Flow::Output => "output:default",
+			Flow::Input => "input:default",
+		}
+	}
+
+	/// The flow of a device entry's key (`None`: an app).
+	pub fn of_key(key: &str) -> Option<Self> {
+		[Flow::Output, Flow::Input]
+			.into_iter()
+			.find(|flow| key.starts_with(flow.prefix()))
+	}
+}
+
+/// The entry is an audio device (output or input), not an app.
+pub fn is_device_key(key: &str) -> bool {
+	Flow::of_key(key).is_some()
+}
+
+/// The entry follows a default device (output or input).
+pub fn is_default_device_key(key: &str) -> bool {
+	Flow::of_key(key).is_some_and(|flow| key == flow.default_key())
+}
+
+/// What a key controls.
+enum Target<'a> {
+	App(&'a str),
+	/// A device: `None` is the default one.
+	Device(Flow, Option<&'a str>),
+}
+
+fn target(key: &str) -> Target<'_> {
+	match Flow::of_key(key) {
+		Some(flow) if key == flow.default_key() => Target::Device(flow, None),
+		Some(flow) => Target::Device(flow, key.strip_prefix(flow.prefix())),
+		None => Target::App(key),
+	}
+}
+
+/// Set the volume of an app or of a device (see [`device_entries`]).
+pub fn set_volume(backend: &dyn AudioBackend, key: &str, volume: Volume) -> AudioResult<()> {
+	match target(key) {
+		Target::App(key) => backend.set_volume(key, volume),
+		Target::Device(flow, id) => backend.set_device_volume(flow, id, volume),
+	}
+}
+
+/// Mute or unmute an app or a device.
+pub fn set_muted(backend: &dyn AudioBackend, key: &str, muted: bool) -> AudioResult<()> {
+	match target(key) {
+		Target::App(key) => backend.set_muted(key, muted),
+		Target::Device(flow, id) => backend.set_device_muted(flow, id, muted),
+	}
+}
+
+/// Route an app to an output, or make a device the default one (the default-device
+/// entries). A dial bound to one device has nothing to route.
+pub fn move_to_output(backend: &dyn AudioBackend, key: &str, device_id: &str) -> AudioResult<()> {
+	match target(key) {
+		Target::App(key) => backend.move_to_output(key, device_id),
+		Target::Device(flow, None) => backend.set_default_device(flow, device_id),
+		Target::Device(_, Some(_)) => Err(AudioError::Other(
+			"a dial bound to one device cannot change device".into(),
+		)),
+	}
+}
+
+/// What an audio device is, shown as its icon (see [`crate::icons::DEVICE_ICONS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+	Speakers,
+	Headphones,
+	/// HDMI or DisplayPort: a monitor or a TV.
+	Display,
+	AirPlay,
+	/// Software devices: virtual cables, aggregates, effect sinks.
+	Virtual,
+	/// Any input device that is not virtual.
+	Microphone,
+}
+
+/// Words in a device name that say it is worn (USB headsets, AirPods over Bluetooth…).
+const HEADPHONE_WORDS: &[&str] = &[
+	"headphone",
+	"headset",
+	"airpods",
+	"buds",
+	"casque",
+	"écouteur",
+	"ecouteur",
+	"kopfhörer",
+];
+/// Words in a device name that say it is a loudspeaker (for Bluetooth devices, which are
+/// otherwise taken as headphones).
+const SPEAKER_WORDS: &[&str] = &[
+	"speaker",
+	"enceinte",
+	"soundlink",
+	"homepod",
+	"boom",
+	"soundbar",
+	"lautsprecher",
+];
+
+impl DeviceKind {
+	pub fn icon_name(self) -> &'static str {
+		match self {
+			DeviceKind::Speakers => "device-speakers",
+			DeviceKind::Headphones => "device-headphones",
+			DeviceKind::Display => "device-display",
+			DeviceKind::AirPlay => "device-airplay",
+			DeviceKind::Virtual => "device-virtual",
+			DeviceKind::Microphone => "device-microphone",
+		}
+	}
+
+	/// The kind a device name tells, if any.
+	pub fn from_name(name: &str) -> Option<Self> {
+		let name = name.to_lowercase();
+		let says = |words: &[&str]| words.iter().any(|word| name.contains(word));
+		if says(&["hdmi", "displayport", "display audio"]) {
+			Some(DeviceKind::Display)
+		} else if says(HEADPHONE_WORDS) {
+			Some(DeviceKind::Headphones)
+		} else if says(&["airplay"]) {
+			Some(DeviceKind::AirPlay)
+		} else if says(&[
+			"virtual",
+			"vb-audio",
+			"voicemeeter",
+			"blackhole",
+			"loopback",
+		]) {
+			Some(DeviceKind::Virtual)
+		} else if says(SPEAKER_WORDS) {
+			Some(DeviceKind::Speakers)
+		} else {
+			None
+		}
+	}
+
+	/// The kind of an input device: virtual sources keep their icon, every other one is a
+	/// microphone (a headset's included).
+	pub fn input(self) -> Self {
+		match self {
+			DeviceKind::Virtual => DeviceKind::Virtual,
+			_ => DeviceKind::Microphone,
+		}
+	}
+
+	/// A Bluetooth device: headphones unless its name says loudspeaker. (Windows reads
+	/// the device's form factor instead.)
+	#[cfg_attr(target_os = "windows", allow(dead_code))]
+	pub fn bluetooth(name: &str) -> Self {
+		match DeviceKind::from_name(name) {
+			Some(DeviceKind::Speakers) => DeviceKind::Speakers,
+			_ => DeviceKind::Headphones,
+		}
+	}
+}
+
+/// An audio device with its volume, for dials in Device mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceLevel {
+	pub id: String,
+	pub name: String,
+	pub volume: Volume,
+	pub muted: bool,
+	pub kind: DeviceKind,
+	/// The system's default device of its flow.
+	pub is_default: bool,
+}
+
+/// The entries a Device-mode dial chooses from, for one flow: the default device
+/// (whichever it is), then every device by name. They share the app list (keys
+/// `output:…` and `input:…`).
+pub fn device_entries(flow: Flow, mut levels: Vec<DeviceLevel>) -> Vec<AppStream> {
+	levels.sort_by_key(|l| l.name.to_lowercase());
+	let entry = |level: &DeviceLevel, key: String| AppStream {
+		key,
+		name: level.name.clone(),
+		icon: IconHint {
+			names: vec![level.kind.icon_name().to_owned()],
+			exe_path: None,
+			// The default device changes; a jack switches to headphones.
+			may_change: true,
+		},
+		volume: level.volume,
+		muted: level.muted,
+		output_id: Some(level.id.clone()),
+		reported: vec![level.name.clone()],
+		pids: Vec::new(),
+	};
+	levels
+		.iter()
+		.find(|l| l.is_default)
+		.map(|l| entry(l, flow.default_key().to_owned()))
+		.into_iter()
+		.chain(
+			levels
+				.iter()
+				.map(|l| entry(l, format!("{}{}", flow.prefix(), l.id))),
+		)
+		.collect()
+}
 
 /// Name to show for an app: system sounds get the translated "System".
 pub fn display_name<'a>(key: &str, name: &'a str) -> &'a str {
@@ -49,6 +275,9 @@ pub struct AppStream {
 	/// Names the app reports (app id, executable, stream name…), as matched against
 	/// `app-names.json`. Only used for diagnostics (`--list`).
 	pub reported: Vec<String>,
+	/// Processes playing the app's streams, to match the focused window (see
+	/// [`crate::focus`]). Empty when unknown.
+	pub pids: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -124,6 +353,36 @@ pub trait AudioBackend: Send + Sync + 'static {
 	/// Highest volume the backend accepts (`1.0` when it cannot amplify).
 	fn max_volume(&self) -> Volume;
 
+	/// The platform has a per-application mixer (not macOS: there, dials control devices).
+	fn per_app(&self) -> bool {
+		true
+	}
+
+	/// Playback or capture devices with their volume, for Device mode.
+	fn device_levels(&self, _flow: Flow) -> AudioResult<Vec<DeviceLevel>> {
+		Err(AudioError::Unsupported)
+	}
+
+	/// Set the volume of a device (`None`: the default one).
+	fn set_device_volume(
+		&self,
+		_flow: Flow,
+		_id: Option<&str>,
+		_volume: Volume,
+	) -> AudioResult<()> {
+		Err(AudioError::Unsupported)
+	}
+
+	/// Mute or unmute a device (`None`: the default one).
+	fn set_device_muted(&self, _flow: Flow, _id: Option<&str>, _muted: bool) -> AudioResult<()> {
+		Err(AudioError::Unsupported)
+	}
+
+	/// Make a device the system's default one of its flow.
+	fn set_default_device(&self, _flow: Flow, _id: &str) -> AudioResult<()> {
+		Err(AudioError::Unsupported)
+	}
+
 	/// Start watching the mixer and call `on_change` whenever something changes.
 	/// Backends without change notifications rely on the periodic refresh instead.
 	fn watch(&self, _on_change: Arc<dyn Fn() + Send + Sync>) {}
@@ -167,6 +426,11 @@ pub(crate) fn group_streams(streams: Vec<AppStream>) -> Vec<AppStream> {
 					app.reported.push(name);
 				}
 			}
+			for pid in stream.pids {
+				if !app.pids.contains(&pid) {
+					app.pids.push(pid);
+				}
+			}
 		} else {
 			apps.push(stream);
 		}
@@ -197,7 +461,58 @@ mod tests {
 			muted,
 			output_id: None,
 			reported: Vec::new(),
+			pids: Vec::new(),
 		}
+	}
+
+	#[test]
+	fn device_entries_start_with_the_default_output() {
+		let level = |id: &str, name: &str, is_default| DeviceLevel {
+			id: id.into(),
+			name: name.into(),
+			volume: 0.5,
+			muted: false,
+			kind: DeviceKind::Speakers,
+			is_default,
+		};
+		let entries = device_entries(
+			Flow::Output,
+			vec![
+				level("b", "Speakers", false),
+				level("a", "Headphones", true),
+			],
+		);
+		let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+		assert_eq!(keys, ["output:default", "output:a", "output:b"]);
+		assert_eq!(entries[0].name, "Headphones");
+		assert!(entries.iter().all(|e| is_device_key(&e.key)));
+		assert!(is_default_device_key("output:default"));
+		let mics = device_entries(Flow::Input, vec![level("m", "Mic", true)]);
+		assert_eq!(mics[0].key, "input:default");
+		assert_eq!(Flow::of_key("input:m"), Some(Flow::Input));
+		assert!(!is_device_key("firefox"));
+		assert!(!is_default_device_key("input:m"));
+	}
+
+	#[test]
+	fn device_kinds_from_names() {
+		let kind = DeviceKind::from_name;
+		assert_eq!(
+			kind("Navi 21/23 HDMI/DP Audio Controller Stéréo numérique (HDMI)"),
+			Some(DeviceKind::Display)
+		);
+		assert_eq!(
+			kind("USB Audio Front Headphones"),
+			Some(DeviceKind::Headphones)
+		);
+		assert_eq!(
+			kind("CABLE Input (VB-Audio Virtual Cable)"),
+			Some(DeviceKind::Virtual)
+		);
+		assert_eq!(kind("USB Audio Speakers"), Some(DeviceKind::Speakers));
+		assert_eq!(kind("GoXLR System"), None);
+		assert_eq!(DeviceKind::bluetooth("AirPods Pro"), DeviceKind::Headphones);
+		assert_eq!(DeviceKind::bluetooth("JBL Boombox 3"), DeviceKind::Speakers);
 	}
 
 	#[test]

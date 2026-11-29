@@ -1,19 +1,19 @@
 //! macOS backend: output devices through the Core Audio HAL (`AudioObject*` calls).
 //!
-//! macOS has no per-application mixer, so the "apps" a dial can pick are output devices:
-//! - System ([`SYSTEM_KEY`]): whatever device is the default output. Its output mode
-//!   changes the default output device.
-//! - one entry per output device that has a volume control (key `device:<UID>`), for a
-//!   dial that always controls the same device.
+//! macOS has no per-application mixer ([`AudioBackend::per_app`] is false), so every dial
+//! is in Device mode: it controls the default output or input, or one device (see
+//! [`super::device_entries`]). The default device's output mode changes the default
+//! device.
 //!
-//! Each entry's icon shows the kind of device (speakers, headphones, display, AirPlay,
-//! virtual), from its transport type, the built-in output's data source and its name.
+//! Each device's icon shows its kind (speakers, headphones, display, AirPlay, virtual),
+//! from its transport type, the built-in output's data source and its name.
 //!
 //! Per-application volume would need Core Audio process taps (macOS 14.2+) or a virtual
 //! audio driver.
 
 use super::{
-	AppStream, AudioBackend, AudioError, AudioResult, IconHint, OutputDevice, SYSTEM_KEY, Volume,
+	AppStream, AudioBackend, AudioError, AudioResult, DeviceKind, DeviceLevel, Flow, OutputDevice,
+	Volume,
 };
 
 use std::collections::HashSet;
@@ -34,14 +34,12 @@ use objc2_core_audio::{
 	kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
 	kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeDisplayPort,
 	kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeVirtual,
-	kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
-	kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
+	kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice,
+	kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
+	kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
 	kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
 use objc2_core_foundation::{CFRetained, CFString};
-
-/// Prefix of the [`AppStream::key`] of a dial bound to one device; the device UID follows.
-const DEVICE_PREFIX: &str = "device:";
 
 /// `kAudioHardwarePropertyRunLoop` ('rnlp'), declared in the deprecated part of the
 /// headers: setting it to NULL makes the HAL deliver notifications on its own thread
@@ -53,49 +51,26 @@ const SYSTEM_OBJECT: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
 /// Data source of the built-in output when headphones are plugged in ('hdpn').
 const DATA_SOURCE_HEADPHONES: u32 = 0x6864_706e;
 
-/// Words in a device name that say it is worn (USB headsets, AirPods over Bluetooth…).
-const HEADPHONE_WORDS: &[&str] = &[
-	"headphone",
-	"headset",
-	"airpods",
-	"buds",
-	"casque",
-	"écouteur",
-	"ecouteur",
-];
-
-/// Words in a Bluetooth device name that say it is a loudspeaker, not headphones.
-const SPEAKER_WORDS: &[&str] = &[
-	"speaker",
-	"enceinte",
-	"soundlink",
-	"homepod",
-	"boom",
-	"soundbar",
-];
-
-/// [`crate::icons::DEVICE_ICONS`] name for a device.
+/// What a device is, from its transport type, the built-in output's data source and its name.
 // Core Audio constants keep their C names.
 #[allow(non_upper_case_globals)]
-fn device_icon(transport: u32, data_source: Option<u32>, name: &str) -> &'static str {
-	let name = name.to_lowercase();
-	let says = |words: &[&str]| words.iter().any(|word| name.contains(word));
+fn device_kind(transport: u32, data_source: Option<u32>, name: &str) -> DeviceKind {
 	match transport {
-		kAudioDeviceTransportTypeHDMI | kAudioDeviceTransportTypeDisplayPort => "device-display",
-		kAudioDeviceTransportTypeAirPlay => "device-airplay",
-		kAudioDeviceTransportTypeVirtual | kAudioDeviceTransportTypeAggregate => "device-virtual",
+		kAudioDeviceTransportTypeHDMI | kAudioDeviceTransportTypeDisplayPort => DeviceKind::Display,
+		kAudioDeviceTransportTypeAirPlay => DeviceKind::AirPlay,
+		kAudioDeviceTransportTypeVirtual | kAudioDeviceTransportTypeAggregate => {
+			DeviceKind::Virtual
+		}
 		kAudioDeviceTransportTypeBluetooth | kAudioDeviceTransportTypeBluetoothLE => {
-			if says(SPEAKER_WORDS) {
-				"device-speakers"
-			} else {
-				"device-headphones"
-			}
+			DeviceKind::bluetooth(name)
 		}
 		kAudioDeviceTransportTypeBuiltIn if data_source == Some(DATA_SOURCE_HEADPHONES) => {
-			"device-headphones"
+			DeviceKind::Headphones
 		}
-		_ if says(HEADPHONE_WORDS) => "device-headphones",
-		_ => "device-speakers",
+		_ => match DeviceKind::from_name(name) {
+			Some(DeviceKind::Headphones) => DeviceKind::Headphones,
+			_ => DeviceKind::Speakers,
+		},
 	}
 }
 
@@ -119,11 +94,20 @@ fn global(selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
 	)
 }
 
-fn output(
-	selector: AudioObjectPropertySelector,
-	element: AudioObjectPropertyElement,
-) -> AudioObjectPropertyAddress {
-	address(selector, kAudioObjectPropertyScopeOutput, element)
+/// The property scope of a flow's streams and controls.
+fn scope(flow: Flow) -> AudioObjectPropertyScope {
+	match flow {
+		Flow::Output => kAudioObjectPropertyScopeOutput,
+		Flow::Input => kAudioObjectPropertyScopeInput,
+	}
+}
+
+/// The system property holding the default device of a flow.
+fn default_selector(flow: Flow) -> AudioObjectPropertySelector {
+	match flow {
+		Flow::Output => kAudioHardwarePropertyDefaultOutputDevice,
+		Flow::Input => kAudioHardwarePropertyDefaultInputDevice,
+	}
 }
 
 fn has(object: AudioObjectID, mut address: AudioObjectPropertyAddress) -> bool {
@@ -248,22 +232,26 @@ fn four_char_code(status: i32) -> String {
 	}
 }
 
-/// Elements of `selector` that a device lets us set on its output: the main element when it
+/// Elements of `selector` that a device lets us set in `scope`: the main element when it
 /// has one, otherwise its stereo channels (many USB devices only have per-channel volume).
-fn controls(device: AudioObjectID, selector: AudioObjectPropertySelector) -> Vec<u32> {
-	let main = output(selector, kAudioObjectPropertyElementMain);
+fn controls(
+	device: AudioObjectID,
+	scope: AudioObjectPropertyScope,
+	selector: AudioObjectPropertySelector,
+) -> Vec<u32> {
+	let main = address(selector, scope, kAudioObjectPropertyElementMain);
 	if has(device, main) && settable(device, main) {
 		return vec![kAudioObjectPropertyElementMain];
 	}
 	let stereo = get::<[u32; 2]>(
 		device,
-		output(kAudioDevicePropertyPreferredChannelsForStereo, 0),
+		address(kAudioDevicePropertyPreferredChannelsForStereo, scope, 0),
 	)
 	.unwrap_or([1, 2]);
 	let mut channels: Vec<u32> = stereo
 		.into_iter()
 		.filter(|&channel| {
-			let address = output(selector, channel);
+			let address = address(selector, scope, channel);
 			has(device, address) && settable(device, address)
 		})
 		.collect();
@@ -271,44 +259,66 @@ fn controls(device: AudioObjectID, selector: AudioObjectPropertySelector) -> Vec
 	channels
 }
 
+/// A device seen from one side: a device with both playback and capture (a headset) is
+/// read once per flow.
 struct Device {
 	id: AudioObjectID,
 	uid: String,
 	name: String,
+	flow: Flow,
 }
 
 impl Device {
-	fn read(id: AudioObjectID) -> Option<Self> {
-		let streams: Vec<AudioObjectID> = get_array(id, output(kAudioDevicePropertyStreams, 0));
+	/// `None` when the device has no stream of that flow.
+	fn read(id: AudioObjectID, flow: Flow) -> Option<Self> {
+		let streams: Vec<AudioObjectID> =
+			get_array(id, address(kAudioDevicePropertyStreams, scope(flow), 0));
 		if streams.is_empty() {
-			return None; // An input-only device.
+			return None;
 		}
 		let uid = get_string(id, global(kAudioDevicePropertyDeviceUID))?;
 		let name = get_string(id, global(kAudioObjectPropertyName)).unwrap_or_else(|| uid.clone());
-		Some(Self { id, uid, name })
+		Some(Self {
+			id,
+			uid,
+			name,
+			flow,
+		})
+	}
+
+	fn at(
+		&self,
+		selector: AudioObjectPropertySelector,
+		element: AudioObjectPropertyElement,
+	) -> AudioObjectPropertyAddress {
+		address(selector, scope(self.flow), element)
+	}
+
+	fn controls(&self, selector: AudioObjectPropertySelector) -> Vec<u32> {
+		controls(self.id, scope(self.flow), selector)
 	}
 
 	/// The loudest of the volume controls, or `None` when the device has none (HDMI, AirPlay…).
 	fn volume(&self) -> Option<Volume> {
-		controls(self.id, kAudioDevicePropertyVolumeScalar)
+		self.controls(kAudioDevicePropertyVolumeScalar)
 			.into_iter()
 			.filter_map(|element| {
-				get::<f32>(self.id, output(kAudioDevicePropertyVolumeScalar, element))
+				get::<f32>(self.id, self.at(kAudioDevicePropertyVolumeScalar, element))
 			})
 			.reduce(f32::max)
 	}
 
 	fn muted(&self) -> bool {
-		let elements = controls(self.id, kAudioDevicePropertyMute);
+		let elements = self.controls(kAudioDevicePropertyMute);
 		!elements.is_empty()
 			&& elements.into_iter().all(|element| {
-				get::<u32>(self.id, output(kAudioDevicePropertyMute, element))
+				get::<u32>(self.id, self.at(kAudioDevicePropertyMute, element))
 					.is_some_and(|m| m != 0)
 			})
 	}
 
 	fn set_volume(&self, volume: Volume) -> AudioResult<()> {
-		let elements = controls(self.id, kAudioDevicePropertyVolumeScalar);
+		let elements = self.controls(kAudioDevicePropertyVolumeScalar);
 		if elements.is_empty() {
 			return Err(AudioError::Other(format!(
 				"{} has no volume control",
@@ -318,7 +328,7 @@ impl Device {
 		for element in elements {
 			set(
 				self.id,
-				output(kAudioDevicePropertyVolumeScalar, element),
+				self.at(kAudioDevicePropertyVolumeScalar, element),
 				volume.clamp(0.0, 1.0),
 			)?;
 		}
@@ -326,50 +336,38 @@ impl Device {
 	}
 
 	fn set_muted(&self, muted: bool) -> AudioResult<()> {
-		let elements = controls(self.id, kAudioDevicePropertyMute);
+		let elements = self.controls(kAudioDevicePropertyMute);
 		if elements.is_empty() {
 			return Err(AudioError::Other(format!("{} cannot be muted", self.name)));
 		}
 		for element in elements {
 			set(
 				self.id,
-				output(kAudioDevicePropertyMute, element),
+				self.at(kAudioDevicePropertyMute, element),
 				u32::from(muted),
 			)?;
 		}
 		Ok(())
 	}
 
-	fn icon(&self) -> &'static str {
+	fn kind(&self) -> DeviceKind {
 		let transport = get::<u32>(self.id, global(kAudioDevicePropertyTransportType)).unwrap_or(0);
 		let data_source = get::<u32>(
 			self.id,
-			output(
+			self.at(
 				kAudioDevicePropertyDataSource,
 				kAudioObjectPropertyElementMain,
 			),
 		);
-		device_icon(transport, data_source, &self.name)
-	}
-
-	fn stream(&self, key: String, name: String) -> AppStream {
-		AppStream {
-			key,
-			name,
-			icon: IconHint {
-				names: vec![self.icon().to_owned()],
-				exe_path: None,
-				may_change: true,
-			},
-			volume: self.volume().unwrap_or(1.0),
-			muted: self.muted(),
-			output_id: Some(self.uid.clone()),
-			reported: vec![self.name.clone(), self.uid.clone()],
+		let kind = device_kind(transport, data_source, &self.name);
+		match self.flow {
+			Flow::Output => kind,
+			Flow::Input => kind.input(),
 		}
 	}
 }
 
-fn devices() -> AudioResult<Vec<Device>> {
+fn devices(flow: Flow) -> AudioResult<Vec<Device>> {
 	let address = global(kAudioHardwarePropertyDevices);
 	if !has(SYSTEM_OBJECT, address) {
 		return Err(AudioError::Unavailable(
@@ -377,15 +375,14 @@ fn devices() -> AudioResult<Vec<Device>> {
 		));
 	}
 	let ids: Vec<AudioObjectID> = get_array(SYSTEM_OBJECT, address);
-	Ok(ids.into_iter().filter_map(Device::read).collect())
+	Ok(ids
+		.into_iter()
+		.filter_map(|id| Device::read(id, flow))
+		.collect())
 }
 
-fn default_output() -> Option<AudioObjectID> {
-	get::<AudioObjectID>(
-		SYSTEM_OBJECT,
-		global(kAudioHardwarePropertyDefaultOutputDevice),
-	)
-	.filter(|&id| id != 0)
+fn default_device(flow: Flow) -> Option<AudioObjectID> {
+	get::<AudioObjectID>(SYSTEM_OBJECT, global(default_selector(flow))).filter(|&id| id != 0)
 }
 
 /// Called by the HAL on its notification thread. `data` is the leaked `on_change` box.
@@ -407,8 +404,8 @@ type Callback = Arc<dyn Fn() + Send + Sync>;
 pub struct CoreAudioBackend {
 	/// Client data for the HAL listeners: a leaked `Box<Callback>`, set once by `watch`.
 	listener: Mutex<Option<usize>>,
-	/// Properties already listened to: (device, selector, element).
-	listening: Mutex<HashSet<(AudioObjectID, u32, u32)>>,
+	/// Properties already listened to: (device, selector, scope, element).
+	listening: Mutex<HashSet<(AudioObjectID, u32, u32, u32)>>,
 }
 
 impl CoreAudioBackend {
@@ -420,7 +417,7 @@ impl CoreAudioBackend {
 		let Some(data) = *self.listener.lock().unwrap_or_else(|e| e.into_inner()) else {
 			return;
 		};
-		let key = (object, address.mSelector, address.mElement);
+		let key = (object, address.mSelector, address.mScope, address.mElement);
 		if !self
 			.listening
 			.lock()
@@ -446,16 +443,17 @@ impl CoreAudioBackend {
 		}
 	}
 
-	/// Watch the volume, mute and data source (headphones plugged in) of every listed device. Devices that appear later are
-	/// picked up on the next refresh; removed devices keep a harmless listener.
+	/// Watch the volume, mute and data source (headphones plugged in) of every listed
+	/// device. Devices that appear later are picked up on the next refresh; removed devices
+	/// keep a harmless listener.
 	fn listen_to_devices(&self, devices: &[Device]) {
 		for device in devices {
 			for selector in [kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyMute] {
-				for element in controls(device.id, selector) {
-					self.listen(device.id, output(selector, element));
+				for element in device.controls(selector) {
+					self.listen(device.id, device.at(selector, element));
 				}
 			}
-			let data_source = output(
+			let data_source = device.at(
 				kAudioDevicePropertyDataSource,
 				kAudioObjectPropertyElementMain,
 			);
@@ -465,47 +463,67 @@ impl CoreAudioBackend {
 		}
 	}
 
-	fn device(&self, uid: &str) -> AudioResult<Device> {
-		devices()?
+	fn device(&self, flow: Flow, uid: &str) -> AudioResult<Device> {
+		devices(flow)?
 			.into_iter()
 			.find(|d| d.uid == uid)
 			.ok_or(AudioError::NotFound)
 	}
 
-	/// The device an app key controls.
-	fn device_for(&self, app_key: &str) -> AudioResult<Device> {
-		if app_key == SYSTEM_KEY {
-			let id = default_output().ok_or(AudioError::NotFound)?;
-			Device::read(id).ok_or(AudioError::NotFound)
-		} else if let Some(uid) = app_key.strip_prefix(DEVICE_PREFIX) {
-			self.device(uid)
-		} else {
-			Err(AudioError::NotFound)
+	/// A device by UID, or the default one of `flow`.
+	fn device_or_default(&self, flow: Flow, uid: Option<&str>) -> AudioResult<Device> {
+		match uid {
+			Some(uid) => self.device(flow, uid),
+			None => {
+				let id = default_device(flow).ok_or(AudioError::NotFound)?;
+				Device::read(id, flow).ok_or(AudioError::NotFound)
+			}
 		}
 	}
 }
 
 impl AudioBackend for CoreAudioBackend {
+	/// No per-application mixer: see the module documentation.
 	fn apps(&self) -> AudioResult<Vec<AppStream>> {
-		let devices = devices()?;
+		Ok(Vec::new())
+	}
+
+	fn per_app(&self) -> bool {
+		false
+	}
+
+	fn device_levels(&self, flow: Flow) -> AudioResult<Vec<DeviceLevel>> {
+		let devices = devices(flow)?;
 		self.listen_to_devices(&devices);
-		let mut apps = Vec::new();
-		let default = default_output();
-		if let Some(device) = devices.iter().find(|d| Some(d.id) == default) {
-			apps.push(device.stream(SYSTEM_KEY.to_owned(), device.name.clone()));
-		}
-		let mut named: Vec<AppStream> = devices
+		let default = default_device(flow);
+		Ok(devices
 			.iter()
-			.filter(|d| d.volume().is_some())
-			.map(|d| d.stream(format!("{DEVICE_PREFIX}{}", d.uid), d.name.clone()))
-			.collect();
-		named.sort_by_key(|a| a.name.to_lowercase());
-		apps.extend(named);
-		Ok(apps)
+			.map(|d| DeviceLevel {
+				id: d.uid.clone(),
+				name: d.name.clone(),
+				volume: d.volume().unwrap_or(1.0),
+				muted: d.muted(),
+				kind: d.kind(),
+				is_default: Some(d.id) == default,
+			})
+			.collect())
+	}
+
+	fn set_device_volume(&self, flow: Flow, uid: Option<&str>, volume: Volume) -> AudioResult<()> {
+		self.device_or_default(flow, uid)?.set_volume(volume)
+	}
+
+	fn set_device_muted(&self, flow: Flow, uid: Option<&str>, muted: bool) -> AudioResult<()> {
+		self.device_or_default(flow, uid)?.set_muted(muted)
+	}
+
+	fn set_default_device(&self, flow: Flow, uid: &str) -> AudioResult<()> {
+		let device = self.device(flow, uid)?;
+		set(SYSTEM_OBJECT, global(default_selector(flow)), device.id)
 	}
 
 	fn outputs(&self) -> AudioResult<Vec<OutputDevice>> {
-		let mut outputs: Vec<OutputDevice> = devices()?
+		let mut outputs: Vec<OutputDevice> = devices(Flow::Output)?
 			.into_iter()
 			.map(|d| OutputDevice {
 				id: d.uid,
@@ -516,27 +534,16 @@ impl AudioBackend for CoreAudioBackend {
 		Ok(outputs)
 	}
 
-	fn set_volume(&self, app_key: &str, volume: Volume) -> AudioResult<()> {
-		self.device_for(app_key)?.set_volume(volume)
+	fn set_volume(&self, _app_key: &str, _volume: Volume) -> AudioResult<()> {
+		Err(AudioError::NotFound)
 	}
 
-	fn set_muted(&self, app_key: &str, muted: bool) -> AudioResult<()> {
-		self.device_for(app_key)?.set_muted(muted)
+	fn set_muted(&self, _app_key: &str, _muted: bool) -> AudioResult<()> {
+		Err(AudioError::NotFound)
 	}
 
-	/// Only System can be routed: it makes the device the default output.
-	fn move_to_output(&self, app_key: &str, output_id: &str) -> AudioResult<()> {
-		if app_key != SYSTEM_KEY {
-			return Err(AudioError::Other(
-				"only System can change output on macOS".into(),
-			));
-		}
-		let device = self.device(output_id)?;
-		set(
-			SYSTEM_OBJECT,
-			global(kAudioHardwarePropertyDefaultOutputDevice),
-			device.id,
-		)
+	fn move_to_output(&self, _app_key: &str, _output_id: &str) -> AudioResult<()> {
+		Err(AudioError::NotFound)
 	}
 
 	fn max_volume(&self) -> Volume {
@@ -561,12 +568,11 @@ impl AudioBackend for CoreAudioBackend {
 			log::debug!("Could not detach Core Audio notifications: {error}");
 		}
 		self.listen(SYSTEM_OBJECT, global(kAudioHardwarePropertyDevices));
-		self.listen(
-			SYSTEM_OBJECT,
-			global(kAudioHardwarePropertyDefaultOutputDevice),
-		);
-		if let Ok(devices) = devices() {
-			self.listen_to_devices(&devices);
+		for flow in [Flow::Output, Flow::Input] {
+			self.listen(SYSTEM_OBJECT, global(default_selector(flow)));
+			if let Ok(devices) = devices(flow) {
+				self.listen_to_devices(&devices);
+			}
 		}
 	}
 }
@@ -576,47 +582,41 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn picks_device_icons() {
+	fn picks_device_kinds() {
+		use DeviceKind::*;
 		assert_eq!(
-			device_icon(kAudioDeviceTransportTypeHDMI, None, "LG UltraFine"),
-			"device-display"
+			device_kind(kAudioDeviceTransportTypeHDMI, None, "LG UltraFine"),
+			Display
 		);
 		assert_eq!(
-			device_icon(kAudioDeviceTransportTypeBluetooth, None, "AirPods Pro"),
-			"device-headphones"
+			device_kind(kAudioDeviceTransportTypeBluetooth, None, "AirPods Pro"),
+			Headphones
 		);
 		assert_eq!(
-			device_icon(kAudioDeviceTransportTypeBluetooth, None, "JBL Boombox 3"),
-			"device-speakers"
+			device_kind(kAudioDeviceTransportTypeBluetooth, None, "JBL Boombox 3"),
+			Speakers
 		);
 		assert_eq!(
-			device_icon(
+			device_kind(
 				kAudioDeviceTransportTypeBuiltIn,
 				Some(DATA_SOURCE_HEADPHONES),
 				"MacBook Pro Speakers"
 			),
-			"device-headphones"
+			Headphones
 		);
 		assert_eq!(
-			device_icon(
+			device_kind(
 				kAudioDeviceTransportTypeBuiltIn,
 				None,
 				"MacBook Pro Speakers"
 			),
-			"device-speakers"
+			Speakers
 		);
-		assert_eq!(device_icon(0, None, "USB Headset"), "device-headphones");
+		assert_eq!(device_kind(0, None, "USB Headset"), Headphones);
 		assert_eq!(
-			device_icon(kAudioDeviceTransportTypeVirtual, None, "BlackHole 2ch"),
-			"device-virtual"
+			device_kind(kAudioDeviceTransportTypeVirtual, None, "BlackHole 2ch"),
+			Virtual
 		);
-		for icon in ["device-display", "device-airplay", "device-virtual"] {
-			assert!(
-				crate::icons::DEVICE_ICONS
-					.iter()
-					.any(|(name, _)| *name == icon)
-			);
-		}
 	}
 
 	#[test]

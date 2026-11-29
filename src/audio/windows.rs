@@ -6,8 +6,8 @@
 //! arbitrary `spawn_blocking` threads.
 
 use super::{
-	AppStream, AudioBackend, AudioError, AudioResult, IconHint, OutputDevice, SYSTEM_KEY, Volume,
-	group_streams,
+	AppStream, AudioBackend, AudioError, AudioResult, DeviceKind, DeviceLevel, Flow, IconHint,
+	OutputDevice, SYSTEM_KEY, Volume, group_streams,
 };
 
 use crate::names::{self, Mapped};
@@ -17,15 +17,18 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
 	AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl2,
 	IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
-	eConsole, eMultimedia, eRender,
+	PKEY_AudioEndpoint_FormFactor, eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::Storage::FileSystem::{
 	GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
-use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::StructuredStorage::{
+	PropVariantToStringAlloc, PropVariantToUInt32,
+};
 use windows::Win32::System::Com::{
 	CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
 };
@@ -33,7 +36,7 @@ use windows::Win32::System::Threading::{
 	OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::System::WinRT::RoGetActivationFactory;
-use windows::core::{GUID, HRESULT, HSTRING, IInspectable, IUnknown, Interface, PWSTR};
+use windows::core::{GUID, HRESULT, HSTRING, IInspectable, IUnknown, Interface, PCWSTR, PWSTR};
 
 pub struct WasapiBackend;
 
@@ -118,6 +121,7 @@ impl AudioBackend for WasapiBackend {
 					muted,
 					output_id: Some(s.device_id.clone()),
 					reported: s.reported(),
+					pids: vec![s.pid],
 				}
 			})
 			.collect();
@@ -193,6 +197,159 @@ impl AudioBackend for WasapiBackend {
 	fn max_volume(&self) -> Volume {
 		1.0
 	}
+
+	fn device_levels(&self, flow: Flow) -> AudioResult<Vec<DeviceLevel>> {
+		let default = default_device(flow).ok().and_then(|d| device_id(&d).ok());
+		let mut levels = Vec::new();
+		for device in devices(flow)? {
+			let Ok(id) = device_id(&device) else {
+				continue;
+			};
+			let name = device_name(&device).unwrap_or_else(|| id.clone());
+			let (volume, muted) = match endpoint_volume(&device) {
+				// SAFETY: COM calls on a valid interface pointer.
+				Ok(endpoint) => unsafe {
+					(
+						endpoint.GetMasterVolumeLevelScalar().unwrap_or(1.0),
+						endpoint.GetMute().is_ok_and(|m| m.as_bool()),
+					)
+				},
+				Err(_) => (1.0, false),
+			};
+			let kind = device_kind(form_factor(&device), &name);
+			levels.push(DeviceLevel {
+				kind: match flow {
+					Flow::Output => kind,
+					Flow::Input => kind.input(),
+				},
+				is_default: default.as_deref() == Some(id.as_str()),
+				id,
+				name,
+				volume,
+				muted,
+			});
+		}
+		Ok(levels)
+	}
+
+	fn set_device_volume(&self, flow: Flow, id: Option<&str>, volume: Volume) -> AudioResult<()> {
+		let endpoint = endpoint_volume(&device_or_default(flow, id)?)?;
+		// SAFETY: COM call on a valid interface pointer; no event context.
+		unsafe { endpoint.SetMasterVolumeLevelScalar(volume.clamp(0.0, 1.0), std::ptr::null()) }
+			.map_err(win_error)
+	}
+
+	fn set_device_muted(&self, flow: Flow, id: Option<&str>, muted: bool) -> AudioResult<()> {
+		let endpoint = endpoint_volume(&device_or_default(flow, id)?)?;
+		// SAFETY: COM call on a valid interface pointer; no event context.
+		unsafe { endpoint.SetMute(muted, std::ptr::null()) }.map_err(win_error)
+	}
+
+	/// The endpoint id says whether it is a playback or a capture device.
+	fn set_default_device(&self, _flow: Flow, id: &str) -> AudioResult<()> {
+		set_default_endpoint(id)
+	}
+}
+
+fn enumerator() -> AudioResult<IMMDeviceEnumerator> {
+	init_com();
+	// SAFETY: creation of the system device enumerator.
+	unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+		.map_err(|e| AudioError::Unavailable(e.to_string()))
+}
+
+fn data_flow(flow: Flow) -> EDataFlow {
+	match flow {
+		Flow::Output => eRender,
+		Flow::Input => eCapture,
+	}
+}
+
+fn default_device(flow: Flow) -> AudioResult<IMMDevice> {
+	// SAFETY: COM call on a valid interface pointer.
+	unsafe { enumerator()?.GetDefaultAudioEndpoint(data_flow(flow), eConsole) }.map_err(win_error)
+}
+
+/// A device by MMDevice id, or the default one of `flow`.
+fn device_or_default(flow: Flow, id: Option<&str>) -> AudioResult<IMMDevice> {
+	match id {
+		// SAFETY: COM call on a valid interface pointer with a valid string.
+		Some(id) => {
+			unsafe { enumerator()?.GetDevice(&HSTRING::from(id)) }.map_err(|_| AudioError::NotFound)
+		}
+		None => default_device(flow),
+	}
+}
+
+fn endpoint_volume(device: &IMMDevice) -> AudioResult<IAudioEndpointVolume> {
+	// SAFETY: COM call on a valid interface pointer.
+	unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.map_err(win_error)
+}
+
+/// `EndpointFormFactor` of a device (speakers, headphones, HDMI…).
+fn form_factor(device: &IMMDevice) -> Option<u32> {
+	// SAFETY: COM calls on valid interface pointers.
+	unsafe {
+		let store = device.OpenPropertyStore(STGM_READ).ok()?;
+		let value = store.GetValue(&PKEY_AudioEndpoint_FormFactor).ok()?;
+		PropVariantToUInt32(&value).ok()
+	}
+}
+
+/// What a device is, from its form factor and name.
+fn device_kind(form_factor: Option<u32>, name: &str) -> DeviceKind {
+	match form_factor {
+		// Headphones, Headset, Handset.
+		Some(3 | 5 | 6) => DeviceKind::Headphones,
+		// DigitalAudioDisplayDevice: HDMI or DisplayPort.
+		Some(9) => DeviceKind::Display,
+		_ => DeviceKind::from_name(name).unwrap_or(DeviceKind::Speakers),
+	}
+}
+
+/// `IPolicyConfig`: undocumented COM interface used by EarTrumpet and SoundSwitch to set
+/// the default playback device (Windows has no public API for it). Its vtable is IUnknown
+/// (3 slots), 10 methods this plugin does not use, then `SetDefaultEndpoint`.
+const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const POLICY_CONFIG_IID: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+const SET_DEFAULT_ENDPOINT_SLOT: usize = 3 + 10;
+
+type SetDefaultEndpointFn =
+	unsafe extern "system" fn(this: *mut c_void, device_id: PCWSTR, role: ERole) -> HRESULT;
+
+fn set_default_endpoint(id: &str) -> AudioResult<()> {
+	init_com();
+	let unavailable =
+		|e: windows::core::Error| AudioError::Other(format!("default device API unavailable: {e}"));
+	// SAFETY: creation of a system COM class; QueryInterface hands back an owned reference,
+	// which `IUnknown::from_raw` releases when dropped.
+	let policy = unsafe {
+		let client: IUnknown =
+			CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL).map_err(unavailable)?;
+		let mut raw: *mut c_void = std::ptr::null_mut();
+		client
+			.query(&POLICY_CONFIG_IID, &mut raw)
+			.ok()
+			.map_err(unavailable)?;
+		if raw.is_null() {
+			return Err(AudioError::Other("default device API unavailable".into()));
+		}
+		IUnknown::from_raw(raw)
+	};
+	let device = HSTRING::from(id);
+	for role in [eConsole, eMultimedia, eCommunications] {
+		let this = policy.as_raw();
+		// SAFETY: `this` implements IPolicyConfig, whose vtable has the method at this slot;
+		// `device` outlives the call.
+		let hr = unsafe {
+			let vtable = *(this as *const *const usize);
+			let method: SetDefaultEndpointFn =
+				std::mem::transmute(*vtable.add(SET_DEFAULT_ENDPOINT_SLOT));
+			method(this, PCWSTR(device.as_ptr()), role)
+		};
+		hr.ok().map_err(win_error)?;
+	}
+	Ok(())
 }
 
 fn init_com() {
@@ -205,14 +362,16 @@ fn win_error(error: windows::core::Error) -> AudioError {
 }
 
 fn render_devices() -> AudioResult<Vec<IMMDevice>> {
-	init_com();
+	devices(Flow::Output)
+}
+
+/// Active playback or capture devices.
+fn devices(flow: Flow) -> AudioResult<Vec<IMMDevice>> {
+	let enumerator = enumerator()?;
 	// SAFETY: COM calls with valid arguments; returned interfaces are reference counted.
 	unsafe {
-		let enumerator: IMMDeviceEnumerator =
-			CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-				.map_err(|e| AudioError::Unavailable(e.to_string()))?;
 		let collection = enumerator
-			.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+			.EnumAudioEndpoints(data_flow(flow), DEVICE_STATE_ACTIVE)
 			.map_err(win_error)?;
 		let count = collection.GetCount().map_err(win_error)?;
 		Ok((0..count).filter_map(|i| collection.Item(i).ok()).collect())
@@ -303,7 +462,7 @@ fn take_co_string(p: PWSTR) -> Option<String> {
 	}
 }
 
-fn process_path(pid: u32) -> Option<PathBuf> {
+pub(crate) fn process_path(pid: u32) -> Option<PathBuf> {
 	// SAFETY: the handle is checked and closed; the buffer outlives the call.
 	unsafe {
 		let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -321,7 +480,7 @@ fn process_path(pid: u32) -> Option<PathBuf> {
 	}
 }
 
-fn app_key(exe: Option<&Path>, pid: u32) -> String {
+pub(crate) fn app_key(exe: Option<&Path>, pid: u32) -> String {
 	exe.and_then(|p| p.file_stem())
 		.map(|n| n.to_string_lossy().to_lowercase())
 		.unwrap_or_else(|| format!("pid-{pid}"))

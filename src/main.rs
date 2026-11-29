@@ -3,6 +3,7 @@ mod animation;
 mod audio;
 mod config;
 mod dial;
+mod focus;
 mod i18n;
 mod icons;
 mod names;
@@ -49,13 +50,46 @@ fn print_diagnostics() {
 		}
 		Err(error) => println!("Applications: {error}"),
 	}
-	match backend.outputs() {
-		Ok(outputs) => {
-			for output in outputs {
-				println!("Output: {} [{}]", output.name, output.id);
+	for flow in [audio::Flow::Output, audio::Flow::Input] {
+		match backend.device_levels(flow) {
+			Ok(levels) => {
+				for level in levels {
+					println!(
+						"{flow:?}: {} [{}]: {:.0}%{}, {:?}{}",
+						level.name,
+						level.id,
+						level.volume * 100.0,
+						if level.muted { " (muted)" } else { "" },
+						level.kind,
+						if level.is_default { ", default" } else { "" },
+					);
+				}
 			}
+			Err(error) => println!("{flow:?} devices: {error}"),
 		}
-		Err(error) => println!("Outputs: {error}"),
+	}
+}
+
+/// `appvolume --focus`: print the focused window and the app it matches, for 20 s.
+fn print_focus() {
+	simplelog::SimpleLogger::init(log::LevelFilter::Info, simplelog::Config::default()).ok();
+	let backend = audio::backend();
+	focus::start(std::sync::Arc::new(move || {
+		let Some(focused) = focus::current() else {
+			return;
+		};
+		let apps = backend.apps().unwrap_or_default();
+		let app = apps.iter().find(|a| focus::matches(a, &focused));
+		println!(
+			"Focused: pid {:?}, names {:?} -> {}",
+			focused.pid,
+			focused.names,
+			app.map_or("no app playing audio".to_owned(), |a| a.key.clone())
+		);
+	}));
+	std::thread::sleep(Duration::from_secs(20));
+	if !focus::available() {
+		println!("The focused window is not tracked on this system.");
 	}
 }
 
@@ -115,6 +149,11 @@ async fn main() -> OpenActionResult<()> {
 		print_diagnostics();
 		return Ok(());
 	}
+	if args.iter().any(|a| a == "--focus") {
+		i18n::init(&args);
+		print_focus();
+		return Ok(());
+	}
 
 	{
 		use simplelog::*;
@@ -143,6 +182,8 @@ async fn main() -> OpenActionResult<()> {
 	plugin
 		.backend
 		.watch(std::sync::Arc::new(move || changed.notify_one()));
+	let changed = plugin.changed.clone();
+	focus::start(std::sync::Arc::new(move || changed.notify_one()));
 
 	tokio::spawn(async {
 		let mut last_full_redraw = Instant::now();

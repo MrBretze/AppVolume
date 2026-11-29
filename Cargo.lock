@@ -16,6 +16,7 @@ dependencies = [
  "dashmap",
  "flate2",
  "image",
+ "libc",
  "log",
  "objc2-core-audio",
  "objc2-core-foundation",

@@ -1,11 +1,12 @@
 //! Per-dial state and what pressing / turning a dial does.
 //!
-//! Volume mode: turn = volume, click = next app, long press = output mode.
+//! Volume mode: turn = volume, click = next app (of the list in list mode; mute in focused
+//! mode), long press = output mode.
 //! Output mode: turn = browse outputs, click = move the app there, long press = cancel.
 
-use crate::action::{ClickAction, Settings};
+use crate::action::{ClickAction, DialMode, ListedApp, Settings};
 use crate::animation::{self, AppSwitchEffect, IconChange, Transition, Tween};
-use crate::audio::AppStream;
+use crate::audio::{AppStream, Flow, is_default_device_key, is_device_key};
 use crate::config;
 use crate::render::Screen;
 use crate::state::{self, PLUGIN};
@@ -26,6 +27,8 @@ static PRESS_IDS: AtomicU64 = AtomicU64::new(0);
 /// "Output changed" screen shown after a successful output change.
 pub struct Confirmation {
 	pub output_name: String,
+	/// A new default microphone, not an output.
+	pub input: bool,
 	started: Instant,
 }
 
@@ -45,9 +48,21 @@ pub enum Mode {
 
 pub struct Dial {
 	pub mode: Mode,
-	/// App chosen by the user (persisted in the action settings).
+	/// How the dial picks its app (persisted in the action settings).
+	dial_mode: DialMode,
+	/// App chosen by the user, or the list entry the dial is on (persisted).
 	app_key: Option<String>,
 	app_name: Option<String>,
+	/// List mode: the apps a click goes through.
+	listed: Vec<ListedApp>,
+	/// Device list mode: the devices a click goes through.
+	listed_devices: Vec<ListedApp>,
+	/// Device mode: the device chosen (`None`: the default output), and its name.
+	device: Option<String>,
+	device_name: Option<String>,
+	/// The platform has a per-application mixer: without one (macOS), every dial is in
+	/// Device mode.
+	per_app: bool,
 	click: ClickAction,
 	app_switch_effect: AppSwitchEffect,
 	/// Which app to show while none was chosen, so dials start on different apps.
@@ -82,11 +97,17 @@ struct Press {
 }
 
 impl Dial {
-	pub fn new(settings: &Settings, default_slot: usize) -> Self {
+	pub fn new(settings: &Settings, default_slot: usize, per_app: bool) -> Self {
 		Self {
 			mode: Mode::Volume,
+			dial_mode: settings.mode,
 			app_key: settings.app.clone(),
 			app_name: settings.app_name.clone(),
+			listed: settings.apps.clone(),
+			listed_devices: settings.device_list.clone(),
+			device: settings.device.clone(),
+			device_name: settings.device_name.clone(),
+			per_app,
 			click: settings.click,
 			app_switch_effect: settings.app_switch_effect,
 			default_slot,
@@ -106,19 +127,140 @@ impl Dial {
 		}
 	}
 
-	/// The app this dial controls, if it is currently playing.
-	pub fn selected_app<'a>(&self, apps: &'a [AppStream]) -> Option<&'a AppStream> {
-		match &self.app_key {
-			Some(key) => apps.iter().find(|a| &a.key == key),
-			None if apps.is_empty() => None,
-			None => Some(&apps[self.default_slot % apps.len()]),
+	/// How the dial picks its app: always a device mode without a per-application mixer.
+	fn dial_mode(&self) -> DialMode {
+		match self.dial_mode {
+			DialMode::Device | DialMode::DeviceList => self.dial_mode,
+			_ if !self.per_app => DialMode::Device,
+			mode => mode,
 		}
 	}
 
-	/// Key and display name of the chosen app, even when it is not playing.
-	pub fn remembered_app(&self) -> Option<(&str, &str)> {
-		let key = self.app_key.as_deref()?;
-		Some((key, self.app_name.as_deref().unwrap_or(key)))
+	/// List modes: the listed apps or devices, and the key of the entry the dial is on.
+	fn list(&self) -> Option<(&[ListedApp], Option<&str>)> {
+		match self.dial_mode() {
+			DialMode::List => Some((&self.listed, self.app_key.as_deref())),
+			DialMode::DeviceList => Some((&self.listed_devices, self.device.as_deref())),
+			_ => None,
+		}
+	}
+
+	/// The entries this dial's mode picks from: output devices in Device mode, apps
+	/// otherwise (both come in the same list, see [`crate::audio::output_entries`]).
+	fn pool<'a>(&self, entries: &'a [AppStream]) -> Vec<&'a AppStream> {
+		let devices = matches!(self.dial_mode(), DialMode::Device | DialMode::DeviceList);
+		entries
+			.iter()
+			.filter(|e| is_device_key(&e.key) == devices)
+			.collect()
+	}
+
+	/// The app (or device) this dial controls, if it is currently playing (present).
+	pub fn selected_app<'a>(&self, apps: &'a [AppStream]) -> Option<&'a AppStream> {
+		match self.remembered_app(apps) {
+			Some((key, _)) => apps.iter().find(|a| a.key == key),
+			// A list mode with an empty list controls nothing.
+			None if self.list().is_some() => None,
+			// Automatic: a different app per dial position.
+			None => {
+				let pool = self.pool(apps);
+				(!pool.is_empty()).then(|| pool[self.default_slot % pool.len()])
+			}
+		}
+	}
+
+	/// Key and display name of the app the dial is on, even when it is not playing.
+	/// `None`: automatic (by position).
+	pub fn remembered_app(&self, apps: &[AppStream]) -> Option<(String, String)> {
+		match self.dial_mode() {
+			DialMode::Device => {
+				let key = self
+					.device
+					.clone()
+					.unwrap_or_else(|| Flow::Output.default_key().to_owned());
+				let name = apps
+					.iter()
+					.find(|a| a.key == key)
+					.map(|a| a.name.clone())
+					.or_else(|| self.device_name.clone())
+					.unwrap_or_else(|| key.clone());
+				Some((key, name))
+			}
+			DialMode::Fixed => {
+				let key = self.app_key.clone()?;
+				let name = self.app_name.clone().unwrap_or_else(|| key.clone());
+				Some((key, name))
+			}
+			DialMode::Focused => PLUGIN.focused_app(),
+			DialMode::List | DialMode::DeviceList => self.list_entry(apps).map(|entry| {
+				// A default device is named after the device it currently is.
+				let name = apps
+					.iter()
+					.find(|a| a.key == entry.key)
+					.map_or_else(|| entry.name.clone(), |a| a.name.clone());
+				(entry.key.clone(), name)
+			}),
+		}
+	}
+
+	/// List modes: the entry the dial is on, else the first one playing, else the first.
+	fn list_entry(&self, apps: &[AppStream]) -> Option<&ListedApp> {
+		let (listed, current) = self.list()?;
+		let playing = |entry: &&ListedApp| apps.iter().any(|a| a.key == entry.key);
+		listed
+			.iter()
+			.find(|entry| current == Some(entry.key.as_str()))
+			.or_else(|| listed.iter().find(playing))
+			.or_else(|| listed.first())
+	}
+
+	/// The entries of a list-mode dial with several, whose icons it shows in a grid.
+	pub fn grid_keys(&self) -> Option<Vec<String>> {
+		let (listed, _) = self.list()?;
+		(listed.len() >= 2).then(|| {
+			listed
+				.iter()
+				.take(crate::icons::GRID_MAX)
+				.map(|entry| entry.key.clone())
+				.collect()
+		})
+	}
+
+	/// What a click does in volume mode: a Focused dial has no other app to go to.
+	fn click_action(&self) -> ClickAction {
+		match self.dial_mode() {
+			DialMode::Focused => ClickAction::Mute,
+			_ => self.click,
+		}
+	}
+
+	/// Apps a "next app" click goes through, in order.
+	fn cycle<'a>(&self, apps: &'a [AppStream]) -> Vec<&'a AppStream> {
+		match self.list() {
+			Some((listed, _)) => listed
+				.iter()
+				.filter_map(|entry| apps.iter().find(|a| a.key == entry.key))
+				.collect(),
+			None => self.pool(apps),
+		}
+	}
+
+	/// Make `app` the dial's app (or device), as a click on "next app" does.
+	fn choose(&mut self, app: &AppStream) {
+		match self.dial_mode() {
+			DialMode::Device => {
+				self.device = Some(app.key.clone()).filter(|key| key != Flow::Output.default_key());
+				self.device_name = Some(app.name.clone());
+			}
+			DialMode::DeviceList => {
+				self.device = Some(app.key.clone());
+				self.device_name = Some(app.name.clone());
+			}
+			_ => {
+				self.app_key = Some(app.key.clone());
+				self.app_name = Some(app.name.clone());
+			}
+		}
 	}
 
 	/// Something on the screen still moves at `now`.
@@ -175,7 +317,12 @@ impl Dial {
 		Some(IconChange {
 			old,
 			new,
-			effect: self.app_switch_effect,
+			// In a grid only the highlight moves: the other effects would move every icon.
+			effect: if self.grid_keys().is_some() {
+				AppSwitchEffect::Crossfade
+			} else {
+				self.app_switch_effect
+			},
 		})
 	}
 
@@ -186,16 +333,26 @@ impl Dial {
 
 	/// Settings changed in the property inspector.
 	pub fn apply_settings(&mut self, settings: &Settings) {
+		self.dial_mode = settings.mode;
 		self.app_key = settings.app.clone();
 		self.app_name = settings.app_name.clone();
+		self.listed = settings.apps.clone();
+		self.listed_devices = settings.device_list.clone();
+		self.device = settings.device.clone();
+		self.device_name = settings.device_name.clone();
 		self.click = settings.click;
 		self.app_switch_effect = settings.app_switch_effect;
 	}
 
 	fn settings(&self) -> Settings {
 		Settings {
+			mode: self.dial_mode,
 			app: self.app_key.clone(),
 			app_name: self.app_name.clone(),
+			apps: self.listed.clone(),
+			device_list: self.listed_devices.clone(),
+			device: self.device.clone(),
+			device_name: self.device_name.clone(),
 			click: self.click,
 			app_switch_effect: self.app_switch_effect,
 		}
@@ -204,11 +361,14 @@ impl Dial {
 
 pub async fn on_rotate(instance: &Instance, ticks: i16, pressed: bool) {
 	let apps = PLUGIN.apps();
-	let outputs_len = PLUGIN.outputs().len();
+	let routes = PLUGIN.routes();
 	let volume_change = {
 		let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) else {
 			return;
 		};
+		let outputs_len = dial
+			.selected_app(&apps)
+			.map_or(0, |app| routes.for_key(&app.key).len());
 		dial.last_input = Instant::now();
 		dial.confirm = None;
 		let held = pressed || dial.press.is_some();
@@ -336,7 +496,7 @@ pub async fn on_touch(instance: &Instance, hold: bool) {
 
 async fn on_click(instance: &Instance) {
 	let (mode, click) = match PLUGIN.dials.get(&instance.instance_id) {
-		Some(dial) => (dial.mode, dial.click),
+		Some(dial) => (dial.mode, dial.click_action()),
 		None => return,
 	};
 	match (mode, click) {
@@ -359,7 +519,8 @@ async fn toggle_mute(instance: &Instance) {
 	};
 	log::debug!("Mute {key}: {muted}");
 	let backend = PLUGIN.backend.clone();
-	match tokio::task::spawn_blocking(move || backend.set_muted(&key, muted)).await {
+	match tokio::task::spawn_blocking(move || crate::audio::set_muted(&*backend, &key, muted)).await
+	{
 		Ok(Ok(())) => {}
 		Ok(Err(error)) => {
 			log::warn!("Could not change mute: {error}");
@@ -372,7 +533,7 @@ async fn toggle_mute(instance: &Instance) {
 
 async fn on_long_press(instance: &Instance) {
 	let apps = PLUGIN.apps();
-	let outputs = PLUGIN.outputs();
+	let routes = PLUGIN.routes();
 	let entered = {
 		let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) else {
 			return;
@@ -385,7 +546,13 @@ async fn on_long_press(instance: &Instance) {
 				true
 			}
 			Mode::Volume => match dial.selected_app(&apps) {
+				// A dial bound to one device has nothing to route.
+				Some(app) if is_device_key(&app.key) && !is_default_device_key(&app.key) => {
+					log::debug!("Output mode refused: {} is one device", app.key);
+					false
+				}
 				Some(app) => {
+					let outputs = routes.for_key(&app.key);
 					let current = app.output_id.as_deref();
 					dial.output_cursor = outputs
 						.iter()
@@ -415,25 +582,25 @@ async fn on_long_press(instance: &Instance) {
 
 async fn select_next_app(instance: &Instance) {
 	let apps = PLUGIN.apps();
-	if apps.is_empty() {
-		log::debug!("Next app: nothing is playing");
-		let _ = instance.show_alert().await;
-		return;
-	}
 	let settings = {
 		let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) else {
 			return;
 		};
-		let next = match dial
-			.selected_app(&apps)
-			.and_then(|a| apps.iter().position(|b| b.key == a.key))
-		{
-			Some(i) => (i + 1) % apps.len(),
+		let cycle = dial.cycle(&apps);
+		if cycle.is_empty() {
+			drop(dial);
+			log::debug!("Next app: nothing is playing");
+			let _ = instance.show_alert().await;
+			return;
+		}
+		let current = dial.selected_app(&apps).map(|a| a.key.clone());
+		let next = match cycle.iter().position(|a| Some(&a.key) == current.as_ref()) {
+			Some(i) => (i + 1) % cycle.len(),
 			None => 0,
 		};
-		log::debug!("Next app: {} ({}/{})", apps[next].key, next + 1, apps.len());
-		dial.app_key = Some(apps[next].key.clone());
-		dial.app_name = Some(apps[next].name.clone());
+		let app = cycle[next];
+		log::debug!("Next app: {} ({}/{})", app.key, next + 1, cycle.len());
+		dial.choose(app);
 		dial.settings()
 	};
 	if let Err(error) = instance.set_settings(&settings).await {
@@ -444,15 +611,16 @@ async fn select_next_app(instance: &Instance) {
 
 async fn apply_output(instance: &Instance) {
 	let apps = PLUGIN.apps();
-	let outputs = PLUGIN.outputs();
+	let routes = PLUGIN.routes();
 	let target = {
 		let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) else {
 			return;
 		};
 		dial.mode = Mode::Volume;
 		let app = dial.selected_app(&apps).map(|a| a.key.clone());
-		let output = outputs
-			.get(dial.output_cursor)
+		let output = app
+			.as_deref()
+			.and_then(|key| routes.for_key(key).get(dial.output_cursor))
 			.map(|o| (o.id.clone(), o.name.clone()));
 		app.zip(output)
 	};
@@ -465,13 +633,17 @@ async fn apply_output(instance: &Instance) {
 	};
 	log::debug!("Moving {app_key} to {output_id}");
 	let backend = PLUGIN.backend.clone();
-	let result =
-		tokio::task::spawn_blocking(move || backend.move_to_output(&app_key, &output_id)).await;
+	let input = Flow::of_key(&app_key) == Some(Flow::Input);
+	let result = tokio::task::spawn_blocking(move || {
+		crate::audio::move_to_output(&*backend, &app_key, &output_id)
+	})
+	.await;
 	match result {
 		Ok(Ok(())) => {
 			if let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) {
 				dial.confirm = Some(Confirmation {
 					output_name,
+					input,
 					started: Instant::now(),
 				});
 			}
@@ -496,5 +668,103 @@ pub fn expire_output_modes() {
 			log::debug!("Output mode timed out");
 			dial.mode = Mode::Volume;
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::audio::IconHint;
+
+	fn app(key: &str) -> AppStream {
+		AppStream {
+			key: key.into(),
+			name: key.into(),
+			icon: IconHint::default(),
+			volume: 1.0,
+			muted: false,
+			output_id: None,
+			reported: Vec::new(),
+			pids: Vec::new(),
+		}
+	}
+
+	fn listed(keys: &[&str]) -> Vec<ListedApp> {
+		keys.iter()
+			.map(|k| ListedApp {
+				key: (*k).into(),
+				name: (*k).into(),
+			})
+			.collect()
+	}
+
+	#[test]
+	fn list_mode_goes_through_listed_apps_that_play() {
+		let apps = [app("discord"), app("firefox"), app("spotify")];
+		let mut dial = Dial::new(
+			&Settings {
+				mode: DialMode::List,
+				apps: listed(&["vlc", "spotify", "discord"]),
+				..Settings::default()
+			},
+			0,
+			true,
+		);
+		// Nothing chosen yet: the first listed app that plays.
+		assert_eq!(dial.selected_app(&apps).unwrap().key, "spotify");
+		// A click skips apps that are not listed or not playing.
+		let cycle: Vec<&str> = dial.cycle(&apps).iter().map(|a| a.key.as_str()).collect();
+		assert_eq!(cycle, ["spotify", "discord"]);
+		// A listed app that stopped playing stays on screen as "not playing".
+		dial.app_key = Some("vlc".into());
+		assert!(dial.selected_app(&apps).is_none());
+		assert_eq!(dial.remembered_app(&apps).unwrap().0, "vlc");
+		// An empty list controls nothing, instead of an app by position.
+		dial.listed.clear();
+		assert!(dial.selected_app(&apps).is_none());
+	}
+
+	#[test]
+	fn device_list_goes_through_listed_devices() {
+		let mut speakers = app("output:default");
+		speakers.name = "Speakers".into();
+		let entries = [
+			app("firefox"),
+			speakers,
+			app("output:hdmi"),
+			app("input:default"),
+		];
+		let mut dial = Dial::new(
+			&Settings {
+				mode: DialMode::DeviceList,
+				device_list: listed(&["input:default", "output:usb", "output:default"]),
+				..Settings::default()
+			},
+			0,
+			// Allowed without a per-application mixer (macOS).
+			false,
+		);
+		assert_eq!(dial.selected_app(&entries).unwrap().key, "input:default");
+		let cycle: Vec<&str> = dial
+			.cycle(&entries)
+			.iter()
+			.map(|a| a.key.as_str())
+			.collect();
+		assert_eq!(cycle, ["input:default", "output:default"]);
+		dial.choose(&entries[1]);
+		// The default output is named after the device it is now.
+		assert_eq!(
+			dial.remembered_app(&entries),
+			Some(("output:default".into(), "Speakers".into()))
+		);
+		assert_eq!(dial.grid_keys().unwrap().len(), 3);
+	}
+
+	#[test]
+	fn focused_dials_mute_on_click() {
+		let mut dial = Dial::new(&Settings::default(), 0, true);
+		assert_eq!(dial.click_action(), ClickAction::NextApp);
+		dial.dial_mode = DialMode::Focused;
+		assert_eq!(dial.click_action(), ClickAction::Mute);
 	}
 }

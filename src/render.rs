@@ -133,17 +133,37 @@ pub struct OutputLine<'a> {
 	pub is_current: bool,
 }
 
-pub fn output_screen(icon: &str, output: Option<OutputLine<'_>>) -> Screen {
+/// `input`: the dial is on a microphone, so the list holds input devices. `device`: the
+/// dial is on a default device, so a click changes the system's default device rather than
+/// moving an app.
+pub fn output_screen(
+	icon: &str,
+	output: Option<OutputLine<'_>>,
+	input: bool,
+	device: bool,
+) -> Screen {
+	let (title, current, none) = if input {
+		("input", "current_input", "no_input")
+	} else {
+		("output", "current_output", "no_output")
+	};
 	let (header, line1, line2, status, status_color) = match output {
 		Some(o) => {
 			let (line1, line2) = wrap_two_lines(o.name, LINE_CHARS);
 			let (status, color) = if o.is_current {
-				(t("current_output"), GREEN)
+				(t(current), GREEN)
 			} else {
-				(t("press_to_apply"), GREY)
+				(
+					t(if device {
+						"press_to_switch"
+					} else {
+						"press_to_apply"
+					}),
+					GREY,
+				)
 			};
 			(
-				format!("{} {}/{}", t("output"), o.index + 1, o.count),
+				format!("{} {}/{}", t(title), o.index + 1, o.count),
 				line1,
 				line2,
 				status,
@@ -151,8 +171,8 @@ pub fn output_screen(icon: &str, output: Option<OutputLine<'_>>) -> Screen {
 			)
 		}
 		None => (
-			t("output").to_owned(),
-			t("no_output").to_owned(),
+			t(title).to_owned(),
+			t(none).to_owned(),
 			String::new(),
 			t("hold_to_go_back"),
 			GREY,
@@ -177,11 +197,15 @@ pub fn output_screen(icon: &str, output: Option<OutputLine<'_>>) -> Screen {
 }
 
 /// "Output changed" confirmation: one frame of the check animation and the new output.
-pub fn confirm_screen(frame: &str, output_name: &str) -> Screen {
+/// `input`: a new default microphone.
+pub fn confirm_screen(frame: &str, output_name: &str, input: bool) -> Screen {
 	let (line1, line2) = wrap_two_lines(output_name, LINE_CHARS);
 	let mut feedback = Map::new();
 	feedback.insert("check".into(), json!(frame));
-	feedback.insert("header".into(), json!({ "value": t("output_changed") }));
+	feedback.insert(
+		"header".into(),
+		json!({ "value": t(if input { "input_changed" } else { "output_changed" }) }),
+	);
 	feedback.insert("output_line1".into(), json!({ "value": line1 }));
 	feedback.insert("output_line2".into(), json!({ "value": line2 }));
 	Screen {

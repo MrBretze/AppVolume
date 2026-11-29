@@ -1,5 +1,6 @@
 //! The single action of the plugin: one per-application volume dial.
 
+use crate::audio::is_device_key;
 use crate::dial::{self, Dial};
 use crate::state::{self, PLUGIN};
 
@@ -10,14 +11,53 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
-	/// Key of the app the dial controls (see [`crate::audio::AppStream::key`]).
+	/// Which app the dial controls: a chosen one, the focused one, or one from a list.
+	pub mode: DialMode,
+	/// Key of the app the dial controls (see [`crate::audio::AppStream::key`]). In list
+	/// mode, the list entry the dial is on.
 	pub app: Option<String>,
 	/// Its display name, shown while the app is not playing.
 	pub app_name: Option<String>,
+	/// List mode: the apps a click goes through, in order.
+	pub apps: Vec<ListedApp>,
+	/// Device list mode: the devices a click goes through, in order (keys `output:…`,
+	/// `input:…`, defaults included).
+	pub device_list: Vec<ListedApp>,
+	/// Device mode: key of the output device (`None`: the default output). In device list
+	/// mode, the list entry the dial is on.
+	pub device: Option<String>,
+	/// Its name, shown while the device is missing.
+	pub device_name: Option<String>,
 	/// What a short click does in volume mode.
 	pub click: ClickAction,
 	/// How the icon changes when the dial switches apps.
 	pub app_switch_effect: crate::animation::AppSwitchEffect,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DialMode {
+	/// One app, chosen in the settings or with a click (automatic by position if none).
+	#[default]
+	Fixed,
+	/// The app in the foreground; the last one that plays audio while the focused app
+	/// does not. A click mutes.
+	Focused,
+	/// A click goes to the next app of [`Settings::apps`] that is playing.
+	List,
+	/// An output device: the default one, or [`Settings::device`]. With
+	/// [`DialMode::DeviceList`], the only modes on macOS, which has no per-application mixer.
+	Device,
+	/// A click goes to the next device of [`Settings::device_list`] that is present.
+	DeviceList,
+}
+
+/// An app of a list-mode dial.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListedApp {
+	pub key: String,
+	pub name: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,8 +76,15 @@ pub enum ClickAction {
 struct InspectorState<'a> {
 	event: &'static str,
 	apps: Vec<InspectorApp<'a>>,
+	/// Devices for Device mode: outputs then inputs, each with its default first (keys
+	/// `output:…`, `input:…`).
+	devices: Vec<InspectorApp<'a>>,
+	/// The platform has a per-application mixer (false on macOS: Device mode only).
+	per_app: bool,
 	/// Highest volume the mixer accepts, in percent (100 on Windows, 150 on Linux).
 	backend_max_volume: u32,
+	/// The focused window is tracked: Focused mode works.
+	focus_available: bool,
 	platform: &'static str,
 }
 
@@ -53,12 +100,23 @@ async fn send_inspector_state(instance: &Instance) {
 		event: "appList",
 		apps: apps
 			.iter()
+			.filter(|a| !is_device_key(&a.key))
 			.map(|a| InspectorApp {
 				key: &a.key,
 				name: crate::audio::display_name(&a.key, &a.name),
 			})
 			.collect(),
+		devices: apps
+			.iter()
+			.filter(|a| is_device_key(&a.key))
+			.map(|a| InspectorApp {
+				key: &a.key,
+				name: &a.name,
+			})
+			.collect(),
+		per_app: PLUGIN.backend.per_app(),
 		backend_max_volume: (PLUGIN.backend.max_volume() * 100.0).round() as u32,
+		focus_available: crate::focus::available(),
 		platform: std::env::consts::OS,
 	};
 	if let Err(error) = instance.send_to_property_inspector(&state).await {
@@ -84,9 +142,10 @@ impl Action for AppVolumeAction {
 			instance.instance_id,
 			settings.app
 		);
-		PLUGIN
-			.dials
-			.insert(instance.instance_id.clone(), Dial::new(settings, slot));
+		PLUGIN.dials.insert(
+			instance.instance_id.clone(),
+			Dial::new(settings, slot, PLUGIN.backend.per_app()),
+		);
 		state::redraw(instance).await;
 		Ok(())
 	}

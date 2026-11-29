@@ -4,8 +4,8 @@
 //! kept for requests and a second one, on its own thread, receives change events.
 
 use super::{
-	AppStream, AudioBackend, AudioError, AudioResult, IconHint, OutputDevice, SYSTEM_KEY, Volume,
-	group_streams,
+	AppStream, AudioBackend, AudioError, AudioResult, DeviceKind, DeviceLevel, Flow, IconHint,
+	OutputDevice, SYSTEM_KEY, Volume, group_streams,
 };
 
 use crate::names::{self, Mapped};
@@ -18,10 +18,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pulseaudio::protocol::port_info::{PortInfo, PortType};
 use pulseaudio::protocol::{
 	self, AuthParams, ChannelVolume, Command, CommandReply, MoveStreamParams, Prop, Props,
-	SetClientNameReply, SetStreamMuteParams, SetStreamVolumeParams, SinkInfoList, SinkInputInfo,
-	SinkInputInfoList, SubscriptionEventFacility, SubscriptionMask,
+	ServerInfo, SetClientNameReply, SetDeviceMuteParams, SetDeviceVolumeParams,
+	SetStreamMuteParams, SetStreamVolumeParams, SinkFlags, SinkInfo, SinkInfoList, SinkInputInfo,
+	SinkInputInfoList, SourceFlags, SourceInfo, SourceInfoList, SubscriptionEventFacility,
+	SubscriptionMask,
 };
 
 /// Icon theme names tried for [`SYSTEM_KEY`] (freedesktop icon themes).
@@ -78,6 +81,93 @@ impl PulseBackend {
 			return Err(AudioError::NotFound);
 		}
 		Ok(matching)
+	}
+
+	/// The sinks or sources (without the monitors of sinks), and the default one's name.
+	fn devices(conn: &mut Connection, flow: Flow) -> AudioResult<(Vec<Device>, Option<CString>)> {
+		let server: ServerInfo = conn.request(&Command::GetServerInfo)?;
+		Ok(match flow {
+			Flow::Output => {
+				let sinks: SinkInfoList = conn.request(&Command::GetSinkInfoList)?;
+				(
+					sinks.iter().map(Device::sink).collect(),
+					server.default_sink_name,
+				)
+			}
+			Flow::Input => {
+				let sources: SourceInfoList = conn.request(&Command::GetSourceInfoList)?;
+				(
+					sources
+						.iter()
+						.filter(|s| s.monitor_of_sink_index.is_none())
+						.map(Device::source)
+						.collect(),
+					server.default_source_name,
+				)
+			}
+		})
+	}
+
+	/// A device by name, or the default one.
+	fn device(conn: &mut Connection, flow: Flow, name: Option<&str>) -> AudioResult<Device> {
+		let (devices, default) = Self::devices(conn, flow)?;
+		let name = match name {
+			Some(name) => CString::new(name).map_err(|_| AudioError::NotFound)?,
+			None => default.ok_or(AudioError::NotFound)?,
+		};
+		devices
+			.into_iter()
+			.find(|d| d.name == name)
+			.ok_or(AudioError::NotFound)
+	}
+}
+
+/// A sink or a source, with what Device mode needs.
+struct Device {
+	index: u32,
+	name: CString,
+	label: String,
+	cvolume: ChannelVolume,
+	muted: bool,
+	kind: DeviceKind,
+}
+
+impl Device {
+	fn sink(sink: &SinkInfo) -> Self {
+		let label = device_label(&sink.name, sink.description.as_ref());
+		Self {
+			index: sink.index,
+			kind: device_kind(
+				&label,
+				&sink.name,
+				sink.ports.get(sink.active_port),
+				&sink.props,
+				sink.flags.contains(SinkFlags::HARDWARE),
+			),
+			name: sink.name.clone(),
+			label,
+			cvolume: sink.cvolume,
+			muted: sink.muted,
+		}
+	}
+
+	fn source(source: &SourceInfo) -> Self {
+		let label = device_label(&source.name, source.description.as_ref());
+		Self {
+			index: source.index,
+			kind: device_kind(
+				&label,
+				&source.name,
+				source.ports.get(source.active_port),
+				&source.props,
+				source.flags.contains(SourceFlags::HARDWARE),
+			)
+			.input(),
+			name: source.name.clone(),
+			label,
+			cvolume: source.cvolume,
+			muted: source.muted,
+		}
 	}
 }
 
@@ -165,6 +255,68 @@ impl AudioBackend for PulseBackend {
 		MAX_VOLUME
 	}
 
+	fn device_levels(&self, flow: Flow) -> AudioResult<Vec<DeviceLevel>> {
+		self.with_conn(|conn| {
+			let (devices, default) = Self::devices(conn, flow)?;
+			Ok(devices
+				.into_iter()
+				.map(|device| DeviceLevel {
+					id: device.name.to_string_lossy().into_owned(),
+					volume: average(&device.cvolume),
+					muted: device.muted,
+					kind: device.kind,
+					is_default: default.as_ref() == Some(&device.name),
+					name: device.label,
+				})
+				.collect())
+		})
+	}
+
+	fn set_device_volume(&self, flow: Flow, id: Option<&str>, volume: Volume) -> AudioResult<()> {
+		let raw = (volume.clamp(0.0, MAX_VOLUME) * VOLUME_NORM).round() as u32;
+		self.with_conn(|conn| {
+			let device = Self::device(conn, flow, id)?;
+			let mut cvolume = ChannelVolume::empty();
+			for _ in 0..device.cvolume.channels().len().max(1) {
+				cvolume.push(protocol::Volume::from_u32_clamped(raw));
+			}
+			let params = SetDeviceVolumeParams {
+				device_index: Some(device.index),
+				device_name: None,
+				volume: cvolume,
+			};
+			conn.ack(&match flow {
+				Flow::Output => Command::SetSinkVolume(params),
+				Flow::Input => Command::SetSourceVolume(params),
+			})
+		})
+	}
+
+	fn set_device_muted(&self, flow: Flow, id: Option<&str>, muted: bool) -> AudioResult<()> {
+		self.with_conn(|conn| {
+			let device = Self::device(conn, flow, id)?;
+			let params = SetDeviceMuteParams {
+				device_index: Some(device.index),
+				device_name: None,
+				mute: muted,
+			};
+			conn.ack(&match flow {
+				Flow::Output => Command::SetSinkMute(params),
+				Flow::Input => Command::SetSourceMute(params),
+			})
+		})
+	}
+
+	fn set_default_device(&self, flow: Flow, id: &str) -> AudioResult<()> {
+		let name = CString::new(id).map_err(|_| AudioError::NotFound)?;
+		self.with_conn(|conn| {
+			conn.ack(&match flow {
+				Flow::Output => Command::SetDefaultSink(name),
+				Flow::Input => Command::SetDefaultSource(name),
+			})
+		})
+	}
+
 	fn watch(&self, on_change: Arc<dyn Fn() + Send + Sync>) {
 		let spawned = std::thread::Builder::new()
 			.name("pulse-events".into())
@@ -190,7 +342,10 @@ fn watch_events(on_change: &(dyn Fn() + Send + Sync)) -> AudioResult<()> {
 		.get_ref()
 		.set_read_timeout(None)
 		.map_err(io_error)?;
-	let mask = SubscriptionMask::SINK | SubscriptionMask::SINK_INPUT | SubscriptionMask::SERVER;
+	let mask = SubscriptionMask::SINK
+		| SubscriptionMask::SINK_INPUT
+		| SubscriptionMask::SOURCE
+		| SubscriptionMask::SERVER;
 	conn.ack(&Command::Subscribe(mask))?;
 	on_change();
 	loop {
@@ -201,6 +356,7 @@ fn watch_events(on_change: &(dyn Fn() + Send + Sync)) -> AudioResult<()> {
 				event.event_facility,
 				SubscriptionEventFacility::Sink
 					| SubscriptionEventFacility::SinkInput
+					| SubscriptionEventFacility::Source
 					| SubscriptionEventFacility::Server
 			) {
 			on_change();
@@ -375,6 +531,10 @@ fn identify(props: &Props, stream_name: &CString) -> (String, Option<Mapped>) {
 
 fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream {
 	let props = &stream.props;
+	let pids: Vec<u32> = prop(props, Prop::ApplicationProcessId)
+		.and_then(|pid| pid.parse().ok())
+		.into_iter()
+		.collect();
 	let binary = prop(props, Prop::ApplicationProcessBinary);
 	let app_name = prop(props, Prop::ApplicationName);
 	let (key, mapped) = identify(props, &stream.name);
@@ -414,6 +574,7 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 			muted: stream.muted,
 			output_id,
 			reported,
+			pids,
 		};
 	}
 
@@ -445,6 +606,7 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 		muted: stream.muted,
 		output_id,
 		reported,
+		pids,
 	}
 }
 
@@ -479,7 +641,11 @@ fn is_generic_icon(name: &str) -> bool {
 }
 
 fn average_volume(stream: &SinkInputInfo) -> Volume {
-	let channels = stream.cvolume.channels();
+	average(&stream.cvolume)
+}
+
+fn average(cvolume: &ChannelVolume) -> Volume {
+	let channels = cvolume.channels();
 	if channels.is_empty() {
 		return 0.0;
 	}
@@ -488,6 +654,53 @@ fn average_volume(stream: &SinkInputInfo) -> Volume {
 		.map(|v| v.as_u32() as f32 / VOLUME_NORM)
 		.sum::<f32>()
 		/ channels.len() as f32
+}
+
+/// A device's description ("USB Audio Speakers"), else its name.
+fn device_label(name: &CString, description: Option<&CString>) -> String {
+	description
+		.map(|d| d.to_string_lossy().into_owned())
+		.filter(|d| !d.is_empty())
+		.unwrap_or_else(|| name.to_string_lossy().into_owned())
+}
+
+/// What a device is: its active port's type, else its bus, driver and name.
+fn device_kind(
+	label: &str,
+	name: &CString,
+	port: Option<&PortInfo>,
+	props: &Props,
+	hardware: bool,
+) -> DeviceKind {
+	match port.map(|p| p.port_type) {
+		Some(PortType::Hdmi | PortType::Tv | PortType::Video) => return DeviceKind::Display,
+		Some(
+			PortType::Headphones
+			| PortType::Headset
+			| PortType::Handset
+			| PortType::Earpiece
+			| PortType::Handsfree,
+		) => return DeviceKind::Headphones,
+		Some(PortType::Bluetooth) => return DeviceKind::bluetooth(label),
+		_ => {}
+	}
+	let id = name.to_string_lossy().to_lowercase();
+	if prop_raw(props, "device.bus").as_deref() == Some("bluetooth") || id.starts_with("bluez") {
+		return DeviceKind::bluetooth(label);
+	}
+	if id.contains("raop") {
+		return DeviceKind::AirPlay;
+	}
+	let port_name = port
+		.and_then(|p| p.description.as_ref())
+		.map(|d| d.to_string_lossy().into_owned())
+		.unwrap_or_default();
+	match DeviceKind::from_name(&format!("{label} {port_name} {id}")) {
+		Some(kind) => kind,
+		// Null sinks, effect chains (EasyEffects), combined sinks.
+		None if !hardware => DeviceKind::Virtual,
+		None => DeviceKind::Speakers,
+	}
 }
 
 /// "ALSA plug-in [java]" (apps playing through the ALSA compatibility layer) → "java".

@@ -2,7 +2,9 @@
 //! code that turns them into LCD feedback.
 
 use crate::animation;
-use crate::audio::{self, AppStream, AudioBackend, AudioError, IconHint, OutputDevice, Volume};
+use crate::audio::{
+	self, AppStream, AudioBackend, AudioError, Flow, IconHint, OutputDevice, Volume,
+};
 use crate::dial::{Dial, Mode};
 use crate::i18n::t;
 use crate::icons;
@@ -24,6 +26,9 @@ const PENDING_VOLUME_HOLD: Duration = Duration::from_millis(1000);
 
 pub static PLUGIN: LazyLock<Plugin> = LazyLock::new(Plugin::new);
 
+/// Opacity of the apps a list-mode dial is not on, in its icon grid.
+const GRID_DIMMED: f32 = 0.45;
+
 /// Scene prefix of an app's volume screen (see [`Screen::scene`]).
 pub const VOLUME_SCENE: &str = "volume:";
 
@@ -36,9 +41,13 @@ pub struct Plugin {
 	/// App key → hint its icon was loaded from, for icons that may change
 	/// ([`IconHint::may_change`]).
 	icon_hints: DashMap<String, IconHint>,
+	/// Icon grids of list-mode dials (see [`Plugin::grid_icon`]), by apps and current app.
+	grids: DashMap<String, String>,
 	fallback_icon: String,
 	/// Frames of the "output changed" animation, rendered once.
 	check_frames: Vec<String>,
+	/// Key and name of the last focused app that plays audio (Focused mode).
+	focused_app: RwLock<Option<(String, String)>>,
 	/// App key → volume sent to the mixer and when.
 	pending_volumes: DashMap<String, (Volume, Instant)>,
 	volume_writer: mpsc::Sender<(String, Volume)>,
@@ -73,8 +82,10 @@ impl Plugin {
 			dials: DashMap::new(),
 			icons: DashMap::new(),
 			icon_hints: DashMap::new(),
+			grids: DashMap::new(),
 			fallback_icon: icons::fallback_icon(),
 			check_frames: icons::check_frames(),
+			focused_app: RwLock::new(None),
 			pending_volumes: DashMap::new(),
 			changed: Arc::new(Notify::new()),
 		}
@@ -104,12 +115,25 @@ impl Plugin {
 		apps
 	}
 
-	pub fn outputs(&self) -> Vec<OutputDevice> {
-		self.snapshot
-			.read()
-			.unwrap_or_else(|e| e.into_inner())
-			.outputs
-			.clone()
+	/// The devices output mode lists: outputs, or microphones for a microphone entry.
+	pub fn routes(&self) -> Routes {
+		let snapshot = self.snapshot.read().unwrap_or_else(|e| e.into_inner());
+		Routes {
+			outputs: snapshot.outputs.clone(),
+			inputs: snapshot
+				.apps
+				.iter()
+				.filter(|a| {
+					Flow::of_key(&a.key) == Some(Flow::Input) && a.key != Flow::Input.default_key()
+				})
+				.filter_map(|a| {
+					Some(OutputDevice {
+						id: a.output_id.clone()?,
+						name: a.name.clone(),
+					})
+				})
+				.collect(),
+		}
 	}
 
 	fn status(&self) -> Status {
@@ -131,6 +155,34 @@ impl Plugin {
 		{
 			log::error!("Volume writer thread is gone");
 		}
+	}
+
+	/// Key and name of the last focused app that plays audio (see [`crate::focus`]).
+	pub fn focused_app(&self) -> Option<(String, String)> {
+		self.focused_app
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.clone()
+	}
+
+	/// The icons of `keys` in a grid (see [`icons::grid`]): `current` fully drawn, the others
+	/// dimmed. Cached until an icon changes.
+	fn grid_icon(&self, keys: &[String], current: &str) -> String {
+		let cache_key = format!("{current}\u{1f}{}", keys.join("\u{1f}"));
+		if let Some(icon) = self.grids.get(&cache_key) {
+			return icon.clone();
+		}
+		let cells: Vec<_> = keys
+			.iter()
+			.map(|key| {
+				let icon = icons::from_data_url(&self.icon(key)).unwrap_or_default();
+				let opacity = if key == current { 1.0 } else { GRID_DIMMED };
+				(icon, opacity)
+			})
+			.collect();
+		let icon = icons::to_data_url(&icons::grid(&cells));
+		self.grids.insert(cache_key, icon.clone());
+		icon
 	}
 
 	fn icon(&self, app_key: &str) -> String {
@@ -156,7 +208,7 @@ fn spawn_volume_writer(backend: Arc<dyn AudioBackend>) -> mpsc::Sender<(String, 
 					}
 				}
 				for (key, volume) in latest {
-					match backend.set_volume(&key, volume) {
+					match audio::set_volume(&*backend, &key, volume) {
 						Ok(()) => log::debug!("Mixer: {key} set to {:.0}%", volume * 100.0),
 						Err(error) => log::warn!("Could not set the volume of {key}: {error}"),
 					}
@@ -167,6 +219,22 @@ fn spawn_volume_writer(backend: Arc<dyn AudioBackend>) -> mpsc::Sender<(String, 
 		log::error!("Could not start the volume writer thread: {error}");
 	}
 	tx
+}
+
+/// What output mode lists, by the flow of the dial's entry (see [`Plugin::routes`]).
+pub struct Routes {
+	outputs: Vec<OutputDevice>,
+	inputs: Vec<OutputDevice>,
+}
+
+impl Routes {
+	pub fn for_key(&self, key: &str) -> &[OutputDevice] {
+		if Flow::of_key(key) == Some(Flow::Input) {
+			&self.inputs
+		} else {
+			&self.outputs
+		}
+	}
 }
 
 /// Re-read the mixer and load icons of newly seen apps (and of apps whose changing icon
@@ -181,7 +249,17 @@ pub async fn refresh() {
 		.collect();
 	let result = tokio::task::spawn_blocking(move || {
 		crate::names::reload_if_changed();
-		let apps = backend.apps();
+		// Output devices share the app list, as `output:…` entries (Device mode).
+		let apps = backend.apps().map(|mut apps| {
+			for flow in [Flow::Output, Flow::Input] {
+				match backend.device_levels(flow) {
+					Ok(levels) => apps.extend(audio::device_entries(flow, levels)),
+					Err(AudioError::Unsupported) => {}
+					Err(error) => log::debug!("{flow:?} devices: {error}"),
+				}
+			}
+			apps
+		});
 		let outputs = backend.outputs();
 		let new_icons: HashMap<String, (IconHint, String)> = match &apps {
 			Ok(apps) => apps
@@ -203,6 +281,9 @@ pub async fn refresh() {
 		return;
 	};
 	let mut replaced = false;
+	if !new_icons.is_empty() {
+		PLUGIN.grids.clear();
+	}
 	for (key, (hint, icon)) in new_icons {
 		if hint.may_change {
 			PLUGIN.icon_hints.insert(key.clone(), hint);
@@ -213,8 +294,8 @@ pub async fn refresh() {
 			.is_some_and(|old| old != icon);
 	}
 	if replaced {
-		// The LCD compares item values and picks the new icon up by itself; the image in
-		// OpenDeck's window is only compared by app and volume.
+		// The LCD compares item values and picks the new icon up by itself; resend the
+		// image in OpenDeck's window too.
 		for mut dial in PLUGIN.dials.iter_mut() {
 			dial.sent_image = None;
 		}
@@ -236,6 +317,19 @@ pub async fn refresh() {
 						.collect::<Vec<_>>(),
 					outputs.len()
 				);
+			}
+			// The focused app is kept while the focus is on an app that plays nothing.
+			if let Some(focused) = crate::focus::current()
+				&& let Some(app) = apps.iter().find(|a| crate::focus::matches(a, &focused))
+			{
+				let mut current = PLUGIN
+					.focused_app
+					.write()
+					.unwrap_or_else(|e| e.into_inner());
+				if current.as_ref().map(|(key, _)| key) != Some(&app.key) {
+					log::debug!("Focused app: {}", app.key);
+					*current = Some((app.key.clone(), app.name.clone()));
+				}
 			}
 			*snapshot = Snapshot {
 				apps,
@@ -292,7 +386,7 @@ async fn animate(instance_id: InstanceId) {
 /// [`animate`] (`from_animation`), whether it should go on.
 async fn send_frame(instance: &Instance, from_animation: bool) -> bool {
 	let apps = PLUGIN.apps();
-	let outputs = PLUGIN.outputs();
+	let routes = PLUGIN.routes();
 	let status = PLUGIN.status();
 	let now = Instant::now();
 
@@ -301,7 +395,7 @@ async fn send_frame(instance: &Instance, from_animation: bool) -> bool {
 			return false;
 		};
 		dial.expire_confirmation();
-		let target = screen_for(&mut dial, &apps, &outputs, status, now);
+		let target = screen_for(&mut dial, &apps, &routes, status, now);
 		let new_image =
 			action_image(&target, &apps).filter(|image| dial.sent_image.as_ref() != Some(image));
 		if let Some(image) = &new_image {
@@ -373,6 +467,8 @@ async fn send_frame(instance: &Instance, from_animation: bool) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionImage {
 	app_key: String,
+	/// The icon the screen shows (an app's, or a list-mode dial's grid).
+	icon: String,
 	/// Volume in percent, rounded to 2 % (a finer change would not show), and muted.
 	/// `None` while the app is not playing.
 	level: Option<(u32, bool)>,
@@ -380,7 +476,7 @@ pub struct ActionImage {
 
 impl ActionImage {
 	fn render(&self) -> String {
-		let icon = icons::from_data_url(&PLUGIN.icon(&self.app_key)).unwrap_or_default();
+		let icon = icons::from_data_url(&self.icon).unwrap_or_default();
 		let level = self.level.map(|(percent, muted)| icons::RingLevel {
 			volume: percent as f32 / 100.0,
 			muted,
@@ -403,6 +499,7 @@ fn action_image(screen: &Screen, apps: &[AppStream]) -> Option<Option<ActionImag
 			});
 			Some(Some(ActionImage {
 				app_key: app_key.to_owned(),
+				icon: screen.icon.clone().unwrap_or_default(),
 				level,
 			}))
 		}
@@ -430,7 +527,7 @@ pub fn forget_all_sent() {
 fn screen_for(
 	dial: &mut Dial,
 	apps: &[AppStream],
-	outputs: &[OutputDevice],
+	routes: &Routes,
 	status: Status,
 	now: Instant,
 ) -> Screen {
@@ -464,26 +561,36 @@ fn screen_for(
 			.get(confirm.frame())
 			.map(String::as_str)
 			.unwrap_or("");
-		return render::confirm_screen(frame, &confirm.output_name).with_scene("confirm".into());
+		return render::confirm_screen(frame, &confirm.output_name, confirm.input)
+			.with_scene("confirm".into());
 	}
 
+	// A list-mode dial shows the icons of all its apps.
+	let grid = dial.grid_keys();
+	let icon_of = |key: &str| match &grid {
+		Some(keys) => PLUGIN.grid_icon(keys, key),
+		None => PLUGIN.icon(key),
+	};
 	let selected = dial.selected_app(apps);
 	match (dial.mode, selected) {
 		(Mode::Output, Some(app)) => {
+			let outputs = routes.for_key(&app.key);
 			let line = outputs.get(dial.output_cursor).map(|o| OutputLine {
 				name: &o.name,
 				index: dial.output_cursor,
 				count: outputs.len(),
 				is_current: app.output_id.as_deref() == Some(o.id.as_str()),
 			});
-			render::output_screen(&PLUGIN.icon(&app.key), line)
+			let input = Flow::of_key(&app.key) == Some(Flow::Input);
+			let device = audio::is_default_device_key(&app.key);
+			render::output_screen(&icon_of(&app.key), line, input, device)
 				.with_scene(format!("output:{}", app.key))
 		}
 		(_, Some(app)) => {
 			let bar = animation::glide(&mut dial.bar, app.volume, now);
 			let mute = animation::glide(&mut dial.mute, if app.muted { 1.0 } else { 0.0 }, now);
 			render::volume_screen(
-				&PLUGIN.icon(&app.key),
+				&icon_of(&app.key),
 				audio::display_name(&app.key, &app.name),
 				VolumeLine::Level {
 					volume: app.volume,
@@ -494,10 +601,10 @@ fn screen_for(
 			)
 			.with_scene(format!("{VOLUME_SCENE}{}", app.key))
 		}
-		(_, None) => match dial.remembered_app() {
+		(_, None) => match dial.remembered_app(apps) {
 			Some((key, name)) => render::volume_screen(
-				&PLUGIN.icon(key),
-				audio::display_name(key, name),
+				&icon_of(&key),
+				audio::display_name(&key, &name),
 				VolumeLine::Message(t("not_playing")),
 				max_percent,
 			)
@@ -535,6 +642,7 @@ mod tests {
 		let image = |key: &str| {
 			Some(Some(ActionImage {
 				app_key: key.to_owned(),
+				icon: String::new(),
 				level: None,
 			}))
 		};

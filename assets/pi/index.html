@@ -35,18 +35,56 @@
 	.value { width: 58px; text-align: right; font-variant-numeric: tabular-nums; }
 	.hint { color: var(--muted); font-size: 11px; margin: 2px 0 6px; }
 	.hidden { display: none; }
+	.apps { margin: 4px 0 6px; max-height: 180px; overflow-y: auto; border: 1px solid var(--line);
+		border-radius: 4px; background: #232323; padding: 2px 0; }
+	.apps label { display: flex; gap: 8px; align-items: center; padding: 3px 8px; cursor: pointer; }
+	.apps label:hover { background: #2c2c2c; }
+	.apps .off { color: var(--muted); }
+	.apps .group { padding: 4px 8px 2px; color: var(--muted); font-size: 11px; text-transform: uppercase;
+		letter-spacing: .06em; }
+	.apps:empty::before { content: attr(data-empty); display: block; padding: 4px 8px; color: var(--muted); }
+	.warning { color: #e8a33d; }
 </style>
 </head>
 <body>
 	<h3 data-i18n="section.dial">This dial</h3>
-	<div class="row">
+	<div class="row" id="modeRow">
+		<label for="mode" data-i18n="mode">Controls</label>
+		<select id="mode">
+			<option value="fixed" data-i18n="mode.fixed">One application</option>
+			<option value="focused" data-i18n="mode.focused">Focused application</option>
+			<option value="list" data-i18n="mode.list">Application list</option>
+			<option value="device" data-i18n="mode.device">Audio device</option>
+			<option value="deviceList" data-i18n="mode.deviceList">Device list</option>
+		</select>
+	</div>
+	<div id="deviceListBlock">
+		<div class="apps" id="deviceChecklist"></div>
+		<p class="hint" data-i18n="hint.deviceList">A click goes to the next ticked device that is connected. Holding the dial on a default device changes it.</p>
+	</div>
+	<div id="deviceBlock">
+		<div class="row">
+			<label for="device" data-i18n="device">Device</label>
+			<select id="device"></select>
+		</div>
+		<p class="hint" data-i18n="hint.device">A default device follows the system setting; holding the dial changes it.</p>
+	</div>
+	<div class="row" id="appRow">
 		<label for="app" data-i18n="app">Application</label>
 		<select id="app"></select>
 	</div>
-	<div class="row">
+	<div id="focusBlock">
+		<p class="hint" data-i18n="hint.focused">Follows the application in the foreground. While it plays no sound, the dial keeps the last one. Click: mute / unmute.</p>
+		<p class="hint warning hidden" id="focusUnavailable" data-i18n="hint.focusUnavailable">The application in the foreground cannot be detected on this system: on Linux, it needs KDE Plasma.</p>
+	</div>
+	<div id="listBlock">
+		<div class="apps" id="appList"></div>
+		<p class="hint" data-i18n="hint.list">A click goes to the next ticked application that is playing.</p>
+	</div>
+	<div class="row" id="clickRow">
 		<label for="click" data-i18n="click">Click</label>
 		<select id="click">
-			<option value="nextApp" data-i18n="click.nextApp">Next application</option>
+			<option value="nextApp" id="clickNext" data-i18n="click.nextApp">Next application</option>
 			<option value="mute" data-i18n="click.mute">Mute / unmute</option>
 		</select>
 	</div>
@@ -121,6 +159,9 @@ let strings = {};
 let dialSettings = {};
 let globalSettings = { ...GLOBAL_DEFAULTS };
 let apps = [];
+let focusAvailable = true;
+let devices = [];
+let perApp = true;
 
 const $ = (id) => document.getElementById(id);
 
@@ -148,6 +189,10 @@ async function loadLanguage() {
 		el.textContent = t(el.dataset.i18n) ?? el.dataset.fallback;
 	});
 	renderApps();
+	renderList();
+	renderDevices();
+	renderDeviceList();
+	showMode();
 	SLIDERS.forEach(showValue);
 }
 
@@ -176,8 +221,178 @@ function renderApps() {
 	select.value = dialSettings.app || "";
 }
 
+// List mode: ticked apps first, in their order, then the other apps that are playing.
+function renderList() {
+	const list = $("appList");
+	list.textContent = "";
+	list.dataset.empty = t("list.empty") ?? "No application is playing.";
+	const listed = dialSettings.apps || [];
+	const entries = [
+		...listed.map((a) => ({ ...a, checked: true })),
+		...apps.filter((a) => !listed.some((l) => l.key === a.key)).map((a) => ({ ...a, checked: false })),
+	];
+	for (const entry of entries) {
+		const label = document.createElement("label");
+		const box = document.createElement("input");
+		box.type = "checkbox";
+		box.checked = entry.checked;
+		box.addEventListener("change", () => {
+			const current = (dialSettings.apps || []).filter((a) => a.key !== entry.key);
+			if (box.checked) current.push({ key: entry.key, name: entry.name });
+			dialSettings.apps = current;
+			saveDialSettings();
+			renderList();
+		});
+		const name = document.createElement("span");
+		const playing = apps.some((a) => a.key === entry.key);
+		name.textContent = playing ? entry.name : (t("app.notPlaying", { name: entry.name }) ?? `${entry.name} (not playing)`);
+		if (!playing) name.className = "off";
+		label.append(box, name);
+		list.appendChild(label);
+	}
+}
+
+function renderDevices() {
+	const select = $("device");
+	select.textContent = "";
+	const group = (label) => {
+		const element = document.createElement("optgroup");
+		element.label = label;
+		select.appendChild(element);
+		return element;
+	};
+	const add = (parent, value, label) => {
+		const option = document.createElement("option");
+		option.value = value;
+		option.textContent = label;
+		parent.appendChild(option);
+	};
+	// The plugin lists outputs ("output:…") then inputs ("input:…"), each with its default
+	// device first ("output:default", "input:default"), named after the device it is now.
+	// The setting stores no key for the default output.
+	const flows = [
+		{ prefix: "output:", label: t("device.outputs") ?? "Outputs", defaultValue: "",
+			defaultLabel: (name) => t("device.default", { name }) ?? `Default output (${name})`,
+			unknown: t("device.defaultUnknown") ?? "Default output" },
+		{ prefix: "input:", label: t("device.inputs") ?? "Microphones", defaultValue: "input:default",
+			defaultLabel: (name) => t("device.defaultInput", { name }) ?? `Default microphone (${name})`,
+			unknown: t("device.defaultInputUnknown") ?? "Default microphone" },
+	];
+	for (const flow of flows) {
+		const parent = group(flow.label);
+		const listed = devices.filter((d) => d.key.startsWith(flow.prefix));
+		const defaultDevice = listed.find((d) => d.key === flow.prefix + "default");
+		add(parent, flow.defaultValue, defaultDevice ? flow.defaultLabel(defaultDevice.name) : flow.unknown);
+		for (const device of listed) {
+			if (device !== defaultDevice) add(parent, device.key, device.name);
+		}
+	}
+	// Keep the chosen device selectable while it is unplugged.
+	if (dialSettings.device && !devices.some((d) => d.key === dialSettings.device)
+		&& dialSettings.device !== "input:default") {
+		const name = dialSettings.deviceName || dialSettings.device;
+		add(select, dialSettings.device, t("device.missing", { name }) ?? `${name} (not connected)`);
+	}
+	select.value = dialSettings.device || "";
+}
+
+// A checkbox per entry, ticked ones first; ticking or unticking saves `settingsKey`.
+function renderChecklist(container, entries, settingsKey, isPresent, absentLabel, rerender) {
+	const listed = dialSettings[settingsKey] || [];
+	for (const entry of entries) {
+		if (entry.group) {
+			const header = document.createElement("div");
+			header.className = "group";
+			header.textContent = entry.group;
+			container.appendChild(header);
+			continue;
+		}
+		const label = document.createElement("label");
+		const box = document.createElement("input");
+		box.type = "checkbox";
+		box.checked = listed.some((l) => l.key === entry.key);
+		box.addEventListener("change", () => {
+			const current = (dialSettings[settingsKey] || []).filter((a) => a.key !== entry.key);
+			if (box.checked) current.push({ key: entry.key, name: entry.name });
+			dialSettings[settingsKey] = current;
+			saveDialSettings();
+			rerender();
+		});
+		const name = document.createElement("span");
+		const present = isPresent(entry.key);
+		name.textContent = present ? (entry.label || entry.name) : absentLabel(entry.label || entry.name);
+		if (!present) name.className = "off";
+		label.append(box, name);
+		container.appendChild(label);
+	}
+}
+
+// Device list mode: outputs then microphones, each with its default device first.
+function renderDeviceList() {
+	const container = $("deviceChecklist");
+	container.textContent = "";
+	const listed = dialSettings.deviceList || [];
+	const entries = [];
+	const flows = [
+		{ prefix: "output:", group: t("device.outputs") ?? "Outputs",
+			defaultLabel: (name) => t("device.default", { name }) ?? `Default output (${name})`,
+			unknown: t("device.defaultUnknown") ?? "Default output" },
+		{ prefix: "input:", group: t("device.inputs") ?? "Microphones",
+			defaultLabel: (name) => t("device.defaultInput", { name }) ?? `Default microphone (${name})`,
+			unknown: t("device.defaultInputUnknown") ?? "Default microphone" },
+	];
+	for (const flow of flows) {
+		entries.push({ group: flow.group });
+		const defaultKey = flow.prefix + "default";
+		const defaultDevice = devices.find((d) => d.key === defaultKey);
+		entries.push({ key: defaultKey, name: flow.unknown,
+			label: defaultDevice ? flow.defaultLabel(defaultDevice.name) : flow.unknown });
+		for (const device of devices) {
+			if (device.key.startsWith(flow.prefix) && device.key !== defaultKey) entries.push(device);
+		}
+		// Ticked devices that are unplugged stay listed.
+		for (const entry of listed) {
+			if (entry.key.startsWith(flow.prefix) && !entries.some((e) => e.key === entry.key)) entries.push(entry);
+		}
+	}
+	renderChecklist(container, entries, "deviceList",
+		(key) => devices.some((d) => d.key === key),
+		(name) => t("device.missing", { name }) ?? `${name} (not connected)`,
+		renderDeviceList);
+}
+
+// Show the options of the dial's mode only.
+function showMode() {
+	// Without a per-application mixer (macOS), every dial controls a device.
+	const chosen = dialSettings.mode || "fixed";
+	const mode = perApp || chosen.startsWith("device") ? chosen : "device";
+	$("deviceBlock").classList.toggle("hidden", mode !== "device");
+	$("mode").value = mode;
+	$("appRow").classList.toggle("hidden", mode !== "fixed");
+	$("focusBlock").classList.toggle("hidden", mode !== "focused");
+	$("focusUnavailable").classList.toggle("hidden", focusAvailable);
+	$("listBlock").classList.toggle("hidden", mode !== "list");
+	$("deviceListBlock").classList.toggle("hidden", mode !== "deviceList");
+	// Without a per-application mixer (macOS), only the device modes are offered.
+	for (const option of $("mode").options) {
+		option.hidden = option.disabled = !perApp && !option.value.startsWith("device");
+	}
+	// Device modes go to the next device.
+	const next = $("clickNext");
+	next.dataset.fallback ??= next.textContent;
+	next.textContent = mode.startsWith("device")
+		? (t("click.nextDevice") ?? "Next device")
+		: (t("click.nextApp") ?? next.dataset.fallback);
+	// A focused dial has no other app to go to: its click mutes.
+	$("clickRow").classList.toggle("hidden", mode === "focused");
+}
+
 function showDialSettings() {
+	showMode();
 	renderApps();
+	renderList();
+	renderDevices();
+	renderDeviceList();
 	$("click").value = dialSettings.click || "nextApp";
 	$("appSwitchEffect").value = dialSettings.appSwitchEffect || "zoom";
 }
@@ -203,6 +418,18 @@ function saveGlobalSettings() {
 	send({ event: "setGlobalSettings", context, payload: globalSettings });
 }
 
+$("mode").addEventListener("change", () => {
+	dialSettings.mode = $("mode").value;
+	saveDialSettings();
+	showMode();
+});
+$("device").addEventListener("change", () => {
+	const key = $("device").value;
+	const device = devices.find((d) => d.key === key);
+	dialSettings.device = key || null;
+	dialSettings.deviceName = key ? (device ? device.name : dialSettings.deviceName) : null;
+	saveDialSettings();
+});
 $("app").addEventListener("change", () => {
 	const key = $("app").value;
 	const app = apps.find((a) => a.key === key);
@@ -272,7 +499,14 @@ function connectElgatoStreamDeckSocket(inPort, inUUID, inRegisterEvent, inInfo, 
 			if (globalSettings.language !== previousLanguage) loadLanguage();
 		} else if (msg.event === "sendToPropertyInspector" && msg.payload && msg.payload.event === "appList") {
 			apps = msg.payload.apps || [];
+			focusAvailable = msg.payload.focusAvailable !== false;
+			devices = msg.payload.devices || [];
+			perApp = msg.payload.perApp !== false;
 			renderApps();
+			renderList();
+			renderDevices();
+			renderDeviceList();
+			showMode();
 			// No amplification on this system (Windows): hide the maximum volume.
 			$("maxVolumeBlock").classList.toggle("hidden", (msg.payload.backendMaxVolume || 100) <= 100);
 		}
