@@ -195,6 +195,7 @@ async fn main() -> OpenActionResult<()> {
 				last_full_redraw = Instant::now();
 			}
 			state::redraw_all().await;
+			action::update_inspectors().await;
 
 			tokio::select! {
 				_ = state::PLUGIN.changed.notified() => tokio::time::sleep(EVENT_DEBOUNCE).await,

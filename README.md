@@ -1,8 +1,10 @@
 # App Volume
 
 An [OpenDeck](https://github.com/nekename/OpenDeck) plugin that turns each Stream Deck+ dial
-into a per-application volume mixer. Built on the [OpenAction API](https://openaction.amankhanna.me/)
-with the [`openaction`](https://crates.io/crates/openaction) crate.
+into a volume mixer: for one application, the application in the foreground, a list of
+applications, or an audio device (speakers, headphones, microphones). Built on the
+[OpenAction API](https://openaction.amankhanna.me/) with the
+[`openaction`](https://crates.io/crates/openaction) crate.
 
 ![Demo: volume, app switch effects, mute and output change on a Stream Deck+](docs/demo.gif)
 
@@ -24,7 +26,7 @@ universal executable). OpenDeck picks the right one.
 | Linux x86_64 | Tested with OpenDeck (Flatpak) on KDE Plasma, PipeWire |
 | Linux ARM64 | Built and unit-tested automatically, not tried on a real machine |
 | Windows 10 / 11 | Built and unit-tested automatically, not tried yet |
-| macOS | Output devices only (see below). Built and unit-tested automatically, not tried yet |
+| macOS | Audio devices only, outputs and microphones (see below). Built and unit-tested automatically, not tried yet |
 
 ## Usage
 
@@ -36,7 +38,7 @@ output device or microphone (on macOS, always a device: see [Platform support](#
 | Input | Effect |
 | --- | --- |
 | Turn | Volume ±5 % (±1 % while the dial is held down) |
-| Click | Next application that is playing audio (or mute / unmute, see [Settings](#settings)) |
+| Click | Next application that is playing audio, or next device (or mute / unmute, see [Settings](#settings)) |
 | Hold (0.5 s) | Enter output mode |
 
 Tapping the dial's part of the touch screen works like a click, and holding it like a long
@@ -45,7 +47,7 @@ press.
 The LCD shows the app icon, its name, the volume and a bar. On Linux the volume goes up to
 150 %; the part above 100 % is drawn in red. A muted app's icon and bar are dimmed. A dial
 keeps its app across restarts: if the app is not playing, the dial shows "Not playing" until
-it plays again.
+it plays again ("Unplugged" for a device).
 
 Changes are animated: the bar glides to the new volume, screens fade into each other, and
 switching apps plays the dial's effect (zoom, crossfade, slide left or slide up).
@@ -78,21 +80,23 @@ fills with the app's volume (one turn is 100 %, the extra goes round again in re
 
 | Input | Effect |
 | --- | --- |
-| Turn | Browse output devices (nothing changes yet) |
-| Click | Move the app to the shown output, back to volume mode |
+| Turn | Browse output devices, or microphones for a microphone dial (nothing changes yet) |
+| Click | Move the app to the shown output, or make the shown device the system default; back to volume mode |
 | Hold (0.5 s) | Cancel, back to volume mode |
 
 Output mode closes by itself after 30 s without input (each dial turn restarts the countdown).
-After a move, a green check confirms it.
+After a change, a green check confirms it. A dial bound to one chosen device has no output
+mode.
 
 ## Settings
 
 Click a dial in OpenDeck to open its settings.
 
 - **This dial**: what it controls (one application, or automatic by position; the
-  focused application; a list of applications), what a click does (next application, or
-  mute / unmute), and the effect when it changes application: zoom, crossfade, slide left
-  or slide up.
+  focused application; a list of applications; an audio device; a list of devices), what a
+  click does (next application or device, or mute / unmute), and the effect when it changes
+  application: zoom, crossfade, slide left or slide up. The list of apps and devices updates
+  while the settings are open.
 - **All dials**: volume step, fine step (dial held down), maximum volume (Linux, up to
   150 %), long-press duration, output-mode timeout, screen language (automatic, English,
   French) and debug logs.
@@ -134,10 +138,10 @@ about 11 characters.
 | macOS | Devices only | Default output | Core Audio. macOS has no public API for another app's volume, so dials are in *Audio device* or *Device list* mode (see below). Max 100 %. |
 
 The **Audio device** mode works on every platform, for outputs and microphones: Linux sinks
-and sources (up to 150 %), Windows endpoints (the default device is set with `IPolicyConfig`, the undocumented interface
-EarTrumpet and SoundSwitch use) and Core Audio devices on macOS. On macOS it is the only
-mode, since per-application volume would need Core Audio process taps (macOS 14.2+) or a
-virtual audio driver. A device without a volume control (HDMI, AirPlay…) can still be made
+and sources (up to 150 %), Windows endpoints (the default device is set with
+`IPolicyConfig`, the undocumented interface EarTrumpet and SoundSwitch use) and Core Audio
+devices on macOS. On macOS the device modes are the only ones, since per-application volume
+would need Core Audio process taps (macOS 14.2+) or a virtual audio driver. A device without a volume control (HDMI, AirPlay…) can still be made
 the default output.
 
 App icons come from the desktop's icon theme on Linux and from each executable on Windows.
@@ -163,6 +167,21 @@ OpenDeck sandbox. The plugin reads them on the host with `flatpak-spawn --host`,
 OpenDeck Flatpak allows, so no extra permission is needed (see [Privacy and
 security](#privacy-and-security)).
 
+## Focused application on Linux
+
+Wayland gives no application the window in the foreground, so the Focused mode works on
+**KDE Plasma** only (5 or 6, Wayland or X11). The plugin loads a small KWin script,
+`kwin-focus.js` (written next to the plugin binary), which sends the active window's
+process id, window class and desktop file name over the session D-Bus at each window
+change; the plugin reads those messages with `busctl monitor`. Inside the OpenDeck
+Flatpak, `busctl` runs on the host through `flatpak-spawn --host`, which the OpenDeck
+Flatpak allows: no extra permission is needed. On other desktops the setting says that
+the focused application cannot be detected.
+
+The window is matched to the app playing audio by process id or by name (Flatpak app id,
+window class, executable). To see what the plugin sees, run the binary with `--focus`: for
+20 s it prints each focused window and the app it matches.
+
 ## Building
 
 Requires a stable Rust toolchain.
@@ -180,32 +199,19 @@ older glibc than the host) and copies `assets/` plus the binary to
 
 The plugin is a single Rust binary using the [`openaction`](https://crates.io/crates/openaction)
 crate for the [OpenAction API](https://openaction.amankhanna.me/): dial and touch events,
-settings, the property inspector, LCD feedback with custom layouts (`assets/layouts/`) and
-the action image.
+per-dial and global settings, the property inspector (it is sent the app and device list
+while it is open), LCD feedback with custom layouts (`assets/layouts/`), the action image,
+and the device connection and wake-up events (the screens are sent again at once).
 
 `.github/workflows/release.yml` tests and builds every platform on each push. Pushing a
 `v*` tag that matches `Version` in `assets/manifest.json` attaches `AppVolume-<version>.zip`
 to the GitHub release of that tag.
 
-## Focused application on Linux
-
-Wayland gives no application the window in the foreground, so the Focused mode works on
-**KDE Plasma** only (5 or 6, Wayland or X11). The plugin loads a small KWin script,
-`kwin-focus.js` (written next to the plugin binary), which sends the active window's
-process id, window class and desktop file name over the session D-Bus at each window
-change; the plugin reads those messages with `busctl monitor`. Inside the OpenDeck
-Flatpak, `busctl` runs on the host through `flatpak-spawn --host`, which the OpenDeck
-Flatpak allows: no extra permission is needed. On other desktops the setting says that
-the focused application cannot be detected.
-
-The window is matched to the app playing audio by process id or by name (Flatpak app id,
-window class, executable). To see what the plugin sees, run the binary with `--focus`: for
-20 s it prints each focused window and the app it matches.
-
 ## Troubleshooting
 
-Run the plugin binary with `--list` to print the applications, volumes, outputs and icon
-lookups it sees. To check from inside the OpenDeck sandbox:
+Run the plugin binary with `--list` to print the applications, devices (with their volume
+and kind), and icon lookups it sees, or with `--focus` to watch the focused window. To check
+from inside the OpenDeck sandbox:
 
 ```sh
 flatpak run --command=$HOME/.var/app/me.amankhanna.opendeck/config/opendeck/plugins/com.mrbretzel.appvolume.sdPlugin/appvolume-x86_64-unknown-linux-gnu me.amankhanna.opendeck --list
@@ -218,8 +224,8 @@ settings to log every dial event; they include application names, so share them 
 
 ## Privacy and security
 
-- The plugin talks only to OpenDeck (local WebSocket) and to the audio server. It makes no
-  network request.
+- The plugin talks only to OpenDeck (local WebSocket), to the audio server and, for Focused
+  mode on KDE Plasma, to KWin. It makes no network request.
 - It reads the desktop's icon theme, `.desktop` files and icon files to show app icons.
   Icon files larger than 4 MiB or images larger than 4096 px are ignored.
 - Inside the OpenDeck Flatpak, it runs two kinds of commands on the host with
@@ -227,14 +233,15 @@ settings to log every dial event; they include application names, so share them 
   of Flatpak apps (`/var/lib/flatpak/exports` and `~/.local/share/flatpak/exports`), and
   `cat` on icon files from that list only.
 - On macOS it only uses Core Audio: it reads no file and runs no command.
+- It writes one file, `kwin-focus.js` next to its binary (Linux, KDE Plasma only).
 - Focused mode on KDE Plasma: it loads the KWin script `appvolume-focus` (see [Focused
   application on Linux](#focused-application-on-linux)) and runs `busctl` on the host, to
   call KWin's scripting interface and watch for the script's messages. Only messages sent
   by KWin are used. Another program of the same user could see those messages (which
   window is active), as it could ask KWin itself.
 - On Windows, Focused mode reads which window is in the foreground and its process.
-- On Windows, output routing calls an undocumented Windows API (see [Platform
-  support](#platform-support)).
+- On Windows, output routing and setting the default device call undocumented Windows APIs
+  (see [Platform support](#platform-support)).
 
 ## License
 

@@ -6,6 +6,7 @@ use crate::state::{self, PLUGIN};
 
 use openaction::*;
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 
 /// Per-dial settings saved by OpenDeck.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -85,7 +86,6 @@ struct InspectorState<'a> {
 	backend_max_volume: u32,
 	/// The focused window is tracked: Focused mode works.
 	focus_available: bool,
-	platform: &'static str,
 }
 
 #[derive(Serialize)]
@@ -94,7 +94,13 @@ struct InspectorApp<'a> {
 	name: &'a str,
 }
 
-async fn send_inspector_state(instance: &Instance) {
+/// Property inspectors open now (see [`update_inspectors`]).
+static INSPECTORS: Mutex<Vec<InstanceId>> = Mutex::new(Vec::new());
+/// The state last sent to them, to send only changes.
+static LAST_STATE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+
+/// What the property inspector needs: apps, devices and platform abilities.
+fn inspector_state() -> serde_json::Value {
 	let apps = PLUGIN.apps();
 	let state = InspectorState {
 		event: "appList",
@@ -117,11 +123,43 @@ async fn send_inspector_state(instance: &Instance) {
 		per_app: PLUGIN.backend.per_app(),
 		backend_max_volume: (PLUGIN.backend.max_volume() * 100.0).round() as u32,
 		focus_available: crate::focus::available(),
-		platform: std::env::consts::OS,
 	};
-	if let Err(error) = instance.send_to_property_inspector(&state).await {
+	serde_json::to_value(&state).unwrap_or_default()
+}
+
+async fn send_inspector_state(instance: &Instance, state: &serde_json::Value) {
+	if let Err(error) = instance.send_to_property_inspector(state).await {
 		log::warn!("Could not reach the property inspector: {error}");
 	}
+}
+
+/// Send the open property inspectors the apps and devices when they changed (apps start
+/// and stop playing, devices are plugged in), instead of having them ask over and over.
+pub async fn update_inspectors() {
+	let open = INSPECTORS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+	if open.is_empty() {
+		return;
+	}
+	let state = inspector_state();
+	{
+		let mut last = LAST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+		if last.as_ref() == Some(&state) {
+			return;
+		}
+		*last = Some(state.clone());
+	}
+	for id in open {
+		if let Some(instance) = openaction::get_instance(id).await {
+			send_inspector_state(&instance, &state).await;
+		}
+	}
+}
+
+/// Send the state to one inspector now (it just opened or asked).
+async fn refresh_inspector(instance: &Instance) {
+	let state = inspector_state();
+	*LAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
+	send_inspector_state(instance, &state).await;
 }
 
 pub struct AppVolumeAction;
@@ -157,6 +195,10 @@ impl Action for AppVolumeAction {
 	) -> OpenActionResult<()> {
 		log::debug!("Dial {} disappeared", instance.instance_id);
 		PLUGIN.dials.remove(&instance.instance_id);
+		INSPECTORS
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.retain(|id| id != &instance.instance_id);
 		Ok(())
 	}
 
@@ -228,7 +270,25 @@ impl Action for AppVolumeAction {
 		instance: &Instance,
 		_settings: &Self::Settings,
 	) -> OpenActionResult<()> {
-		send_inspector_state(instance).await;
+		{
+			let mut open = INSPECTORS.lock().unwrap_or_else(|e| e.into_inner());
+			if !open.contains(&instance.instance_id) {
+				open.push(instance.instance_id.clone());
+			}
+		}
+		refresh_inspector(instance).await;
+		Ok(())
+	}
+
+	async fn property_inspector_did_disappear(
+		&self,
+		instance: &Instance,
+		_settings: &Self::Settings,
+	) -> OpenActionResult<()> {
+		INSPECTORS
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.retain(|id| id != &instance.instance_id);
 		Ok(())
 	}
 
@@ -239,7 +299,7 @@ impl Action for AppVolumeAction {
 		payload: &serde_json::Value,
 	) -> OpenActionResult<()> {
 		if payload["cmd"] == "getApps" {
-			send_inspector_state(instance).await;
+			refresh_inspector(instance).await;
 		}
 		Ok(())
 	}

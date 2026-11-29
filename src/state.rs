@@ -26,6 +26,9 @@ const PENDING_VOLUME_HOLD: Duration = Duration::from_millis(1000);
 
 pub static PLUGIN: LazyLock<Plugin> = LazyLock::new(Plugin::new);
 
+/// Most icon grids kept (see [`Plugin::grid_icon`]).
+const GRID_CACHE_MAX: usize = 64;
+
 /// Opacity of the apps a list-mode dial is not on, in its icon grid.
 const GRID_DIMMED: f32 = 0.45;
 
@@ -181,6 +184,10 @@ impl Plugin {
 			})
 			.collect();
 		let icon = icons::to_data_url(&icons::grid(&cells));
+		// One entry per list and current app: a handful in practice.
+		if self.grids.len() >= GRID_CACHE_MAX {
+			self.grids.clear();
+		}
 		self.grids.insert(cache_key, icon.clone());
 		icon
 	}
@@ -249,18 +256,33 @@ pub async fn refresh() {
 		.collect();
 	let result = tokio::task::spawn_blocking(move || {
 		crate::names::reload_if_changed();
-		// Output devices share the app list, as `output:…` entries (Device mode).
+		// Devices share the app list, as `output:…` and `input:…` entries (Device mode).
+		// The output list of output mode comes from the same read.
+		let mut outputs = None;
 		let apps = backend.apps().map(|mut apps| {
 			for flow in [Flow::Output, Flow::Input] {
 				match backend.device_levels(flow) {
-					Ok(levels) => apps.extend(audio::device_entries(flow, levels)),
+					Ok(levels) => {
+						if flow == Flow::Output {
+							let mut list: Vec<OutputDevice> = levels
+								.iter()
+								.map(|l| OutputDevice {
+									id: l.id.clone(),
+									name: l.name.clone(),
+								})
+								.collect();
+							list.sort_by_key(|o| o.name.to_lowercase());
+							outputs = Some(list);
+						}
+						apps.extend(audio::device_entries(flow, levels));
+					}
 					Err(AudioError::Unsupported) => {}
 					Err(error) => log::debug!("{flow:?} devices: {error}"),
 				}
 			}
 			apps
 		});
-		let outputs = backend.outputs();
+		let outputs = outputs.map_or_else(|| backend.outputs(), Ok);
 		let new_icons: HashMap<String, (IconHint, String)> = match &apps {
 			Ok(apps) => apps
 				.iter()
@@ -605,7 +627,11 @@ fn screen_for(
 			Some((key, name)) => render::volume_screen(
 				&icon_of(&key),
 				audio::display_name(&key, &name),
-				VolumeLine::Message(t("not_playing")),
+				VolumeLine::Message(t(if audio::is_device_key(&key) {
+					"unplugged"
+				} else {
+					"not_playing"
+				})),
 				max_percent,
 			)
 			.with_scene(format!("{VOLUME_SCENE}{key}")),

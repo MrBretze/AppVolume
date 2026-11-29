@@ -484,8 +484,7 @@ function connectElgatoStreamDeckSocket(inPort, inUUID, inRegisterEvent, inInfo, 
 		send({ event: "getGlobalSettings", context });
 		send({ event: "sendToPlugin", action: actionUUID, context, payload: { cmd: "getApps" } });
 	};
-	// Apps start and stop playing: keep the list current while the page is open.
-	setInterval(() => send({ event: "sendToPlugin", action: actionUUID, context, payload: { cmd: "getApps" } }), 3000);
+	// The plugin sends the list again whenever apps or devices change.
 	ws.onmessage = (e) => {
 		const msg = JSON.parse(e.data);
 		if (msg.event === "didReceiveSettings" && msg.payload) {

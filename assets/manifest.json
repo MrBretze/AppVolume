@@ -1,6 +1,6 @@
 {
 	"Name": "App Volume",
-	"Description": "Per-application volume and output device on Stream Deck+ dials.",
+	"Description": "Per-application, focused-app and audio device volume (outputs and microphones) on Stream Deck+ dials.",
 	"Author": "MrBretzel",
 	"Version": "0.2.0",
 	"SDKVersion": 2,
@@ -24,7 +24,7 @@
 			"UUID": "com.mrbretzel.appvolume.dial",
 			"Name": "App volume",
 			"Icon": "icons/action",
-			"Tooltip": "Control the volume and output device of one application",
+			"Tooltip": "Control the volume, mute and output of an application, the focused one, a list of them, or an audio device",
 			"Controllers": ["Encoder"],
 			"SupportedInMultiActions": false,
 			"PropertyInspectorPath": "pi/index.html",
@@ -33,8 +33,10 @@
 				"layout": "layouts/volume.json",
 				"Icon": "icons/action",
 				"TriggerDescription": {
-					"Rotate": "Volume (hold for 1% steps) / choose output",
-					"Push": "Next app / apply output; hold: output mode"
+					"Rotate": "Volume (hold for fine steps) / choose output",
+					"Push": "Next app or mute / apply output; hold: output mode",
+					"Touch": "Same as pushing the dial",
+					"LongTouch": "Output mode / cancel"
 				}
 			}
 		}

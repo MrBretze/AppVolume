@@ -28,6 +28,8 @@ const MONITOR_SETUP: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_secs(10);
 /// Longest monitor line read: a focus message is a few hundred bytes.
 const MAX_LINE: u64 = 64 * 1024;
+/// The script sends three names (window class, desktop file, resource name).
+const MAX_NAMES: usize = 4;
 
 type Callback = Arc<dyn Fn() + Send + Sync>;
 
@@ -150,6 +152,8 @@ fn track(on_change: &Callback) -> Result<(), String> {
 		busctl(&[
 			"monitor",
 			&format!("--match=type='method_call',interface='{INTERFACE}',member='activated'"),
+			// KWin restarting loses the script and changes its D-Bus name.
+			"--match=type='signal',member='NameOwnerChanged',arg0='org.kde.KWin'",
 		])
 		.stdout(Stdio::piped())
 		.spawn()
@@ -178,15 +182,34 @@ fn track(on_change: &Callback) -> Result<(), String> {
 		if read == 0 {
 			return Ok(());
 		}
-		if let Some(focused) = parse(&line, &owner) {
-			set(focused, on_change.as_ref());
+		match parse(&line, &owner) {
+			Some(Message::Focus(focused)) => set(focused, on_change.as_ref()),
+			Some(Message::KwinChanged) => {
+				log::info!("KWin restarted: loading the focus script again");
+				return Ok(());
+			}
+			None => {}
 		}
 	}
 }
 
-/// A focus message from `busctl monitor --json=short`, if it really comes from KWin.
-fn parse(line: &str, owner: &str) -> Option<Focused> {
+enum Message {
+	Focus(Focused),
+	/// `org.kde.KWin` changed owner: KWin restarted (or quit).
+	KwinChanged,
+}
+
+/// A message from `busctl monitor --json=short`: a focus change if it really comes from
+/// KWin, or a change of KWin's owner if it comes from the bus itself (which no client can
+/// impersonate).
+fn parse(line: &str, owner: &str) -> Option<Message> {
 	let message: Value = serde_json::from_str(line).ok()?;
+	if message["sender"] == "org.freedesktop.DBus"
+		&& message["member"] == "NameOwnerChanged"
+		&& message["payload"]["data"][0] == "org.kde.KWin"
+	{
+		return Some(Message::KwinChanged);
+	}
 	if message["sender"] != owner
 		|| message["interface"] != INTERFACE
 		|| message["member"] != "activated"
@@ -204,9 +227,10 @@ fn parse(line: &str, owner: &str) -> Option<Focused> {
 		.skip(1)
 		.filter_map(Value::as_str)
 		.filter(|name| !name.is_empty())
+		.take(MAX_NAMES)
 		.map(|name| name.chars().take(256).collect())
 		.collect();
-	Some(Focused { pid, names })
+	Some(Message::Focus(Focused { pid, names }))
 }
 
 #[cfg(test)]
@@ -217,7 +241,9 @@ mod tests {
 
 	#[test]
 	fn parses_focus_messages_from_kwin_only() {
-		let focused = parse(LINE, ":1.20").unwrap();
+		let Some(Message::Focus(focused)) = parse(LINE, ":1.20") else {
+			panic!("not a focus message");
+		};
 		assert_eq!(focused.pid, Some(49822));
 		assert_eq!(
 			focused.names,
@@ -229,5 +255,13 @@ mod tests {
 		// Another client calling the same method is ignored.
 		assert!(parse(LINE, ":1.99").is_none());
 		assert!(parse("not json", ":1.20").is_none());
+		// KWin restarting, announced by the bus; a client cannot fake the bus's name.
+		let restart = r#"{"type":"signal","sender":"org.freedesktop.DBus","member":"NameOwnerChanged","payload":{"type":"sss","data":["org.kde.KWin",":1.20",""]}}"#;
+		assert!(matches!(
+			parse(restart, ":1.20"),
+			Some(Message::KwinChanged)
+		));
+		let fake = restart.replace("org.freedesktop.DBus\",\"member", ":1.99\",\"member");
+		assert!(parse(&fake, ":1.20").is_none());
 	}
 }

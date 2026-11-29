@@ -1,14 +1,16 @@
 {
 	"Name": "Volume des applis",
-	"Description": "Volume et sortie audio de chaque application sur les molettes du Stream Deck+.",
+	"Description": "Volume de chaque application, de l'application au premier plan et des périphériques audio (sorties et micros) sur les molettes du Stream Deck+.",
 	"Category": "Volume des applis",
 	"com.mrbretzel.appvolume.dial": {
 		"Name": "Volume d'une appli",
-		"Tooltip": "Contrôle le volume et la sortie audio d'une application",
+		"Tooltip": "Contrôle le volume, le muet et la sortie d'une application, de celle au premier plan, d'une liste, ou d'un périphérique audio",
 		"Encoder": {
 			"TriggerDescription": {
-				"Rotate": "Volume (maintenir : pas de 1 %) / choix de la sortie",
-				"Push": "Appli suivante / appliquer la sortie ; maintenir : mode sortie"
+				"Rotate": "Volume (maintenir : pas fin) / choix de la sortie",
+				"Push": "Appli suivante ou muet / appliquer la sortie ; maintenir : mode sortie",
+				"Touch": "Comme appuyer sur la molette",
+				"LongTouch": "Mode sortie / annuler"
 			}
 		}
 	},
@@ -16,6 +18,7 @@
 		"system": "Système",
 		"muted": "Muet",
 		"not_playing": "Inactive",
+		"unplugged": "Débranché",
 		"no_audio": "Aucun son",
 		"nothing_playing": "Rien ne joue",
 		"no_audio_access": "Pas d'accès audio",
