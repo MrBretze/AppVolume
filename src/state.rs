@@ -382,40 +382,52 @@ pub async fn refresh() {
 /// Bring a dial's LCD up to date, sending only what changed since last time. Starts a
 /// task that sends the next frames while something moves (see [`crate::animation`]).
 pub async fn redraw(instance: &Instance) {
-	if send_frame(instance, false).await {
-		tokio::spawn(animate(instance.instance_id.clone()));
+	if let Some(task) = send_frame(instance, None).await {
+		tokio::spawn(animate(instance.instance_id.clone(), task));
 	}
 }
 
 /// Send the next frames of a dial until nothing moves any more.
-async fn animate(instance_id: InstanceId) {
+/// `task` numbers it: when a newer task replaces it, it ends.
+async fn animate(instance_id: InstanceId, task: u64) {
+	let mut delay = animation::FRAME;
 	loop {
-		tokio::time::sleep(animation::FRAME).await;
+		tokio::time::sleep(delay).await;
 		let moving = match openaction::get_instance(instance_id.clone()).await {
-			Some(instance) => send_frame(&instance, true).await,
+			Some(instance) => send_frame(&instance, Some(task)).await.is_some(),
 			None => false,
 		};
-		if !moving {
-			if let Some(mut dial) = PLUGIN.dials.get_mut(&instance_id) {
-				dial.animating = false;
-			}
+		let Some(mut dial) = PLUGIN.dials.get_mut(&instance_id) else {
+			return;
+		};
+		if dial.animation_task != task {
 			return;
 		}
+		if !moving {
+			dial.animating = false;
+			return;
+		}
+		// A scrolling name alone needs a frame only when it takes a step.
+		delay = dial.frame_delay(Instant::now());
+		dial.animation_slow = delay > animation::FRAME;
 	}
 }
 
 /// Send the current frame. From [`redraw`], returns whether to start [`animate`]; from
 /// [`animate`] (`from_animation`), whether it should go on.
-async fn send_frame(instance: &Instance, from_animation: bool) -> bool {
+async fn send_frame(instance: &Instance, task: Option<u64>) -> Option<u64> {
+	let from_animation = task.is_some();
 	let apps = PLUGIN.apps();
 	let routes = PLUGIN.routes();
 	let status = PLUGIN.status();
 	let now = Instant::now();
 
 	let (new_layout, diff, new_image, result) = {
-		let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) else {
-			return false;
-		};
+		let mut dial = PLUGIN.dials.get_mut(&instance.instance_id)?;
+		if task.is_some_and(|task| task != dial.animation_task) {
+			// A newer animation task took over.
+			return None;
+		}
 		dial.expire_confirmation();
 		let target = screen_for(&mut dial, &apps, &routes, status, now);
 		let new_image =
@@ -441,11 +453,17 @@ async fn send_frame(instance: &Instance, from_animation: bool) -> bool {
 		// Decided under the same lock as the frame, so no frame is left out.
 		let moving = dial.is_animating(now);
 		let result = if from_animation {
-			moving
+			moving.then_some(dial.animation_task)
 		} else {
-			let start = moving && !dial.animating;
-			dial.animating |= start;
-			start
+			// A new task, unless one runs at full speed: one that sleeps until a scrolling
+			// name's next step is replaced as soon as something else moves.
+			let start = moving && (!dial.animating || (dial.animation_slow && dial.is_moving(now)));
+			start.then(|| {
+				dial.animating = true;
+				dial.animation_slow = false;
+				dial.animation_task += 1;
+				dial.animation_task
+			})
 		};
 		(new_layout, diff, new_image, result)
 	};
@@ -555,6 +573,8 @@ fn screen_for(
 ) -> Screen {
 	let max_percent = PLUGIN.max_percent();
 	let fallback = &PLUGIN.fallback_icon;
+	// A long name keeps scrolling from where it was only if this screen shows it again.
+	let scroll = dial.take_name_scroll();
 	match status {
 		Status::Unavailable => {
 			return render::volume_screen(
@@ -611,9 +631,10 @@ fn screen_for(
 		(_, Some(app)) => {
 			let bar = animation::glide(&mut dial.bar, app.volume, now);
 			let mute = animation::glide(&mut dial.mute, if app.muted { 1.0 } else { 0.0 }, now);
+			let name = dial.shown_name(audio::display_name(&app.key, &app.name), now, scroll);
 			render::volume_screen(
 				&icon_of(&app.key),
-				audio::display_name(&app.key, &app.name),
+				&name,
 				VolumeLine::Level {
 					volume: app.volume,
 					bar,
@@ -626,7 +647,7 @@ fn screen_for(
 		(_, None) => match dial.remembered_app(apps) {
 			Some((key, name)) => render::volume_screen(
 				&icon_of(&key),
-				audio::display_name(&key, &name),
+				&dial.shown_name(audio::display_name(&key, &name), now, scroll),
 				VolumeLine::Message(t(if audio::is_device_key(&key) {
 					"unplugged"
 				} else {

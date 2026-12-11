@@ -50,7 +50,9 @@ keeps its app across restarts: if the app is not playing, the dial shows "Not pl
 it plays again ("Unplugged" for a device).
 
 Changes are animated: the bar glides to the new volume, screens fade into each other, and
-switching apps plays the dial's effect (zoom, crossfade, slide left or slide up).
+switching apps plays the dial's effect (zoom, crossfade, slide left or slide up). A name
+longer than the screen (16 characters) scrolls: it rests 2 s, moves one character every
+250 ms to its end, rests, and starts over.
 
 **Which app a dial controls** (the dial's *Controls* setting)
 
@@ -219,9 +221,10 @@ per-dial and global settings, the property inspector (it is sent the app and dev
 while it is open), LCD feedback with custom layouts (`assets/layouts/`), the action image,
 and the device connection and wake-up events (the screens are sent again at once).
 
-`.github/workflows/release.yml` tests and builds every platform on each push. Pushing a
-`v*` tag that matches `Version` in `assets/manifest.json` attaches `AppVolume-<version>.zip`
-to the GitHub release of that tag.
+`.github/workflows/release.yml` tests and builds every platform when a `v*` tag is pushed,
+or when started by hand (Actions → Build → Run workflow); pushes to `main` do not run it. A
+`v*` tag that matches `Version` in `assets/manifest.json` gets `AppVolume-<version>.zip`
+attached to its GitHub release.
 
 ## Troubleshooting
 

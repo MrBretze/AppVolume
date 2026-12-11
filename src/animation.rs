@@ -39,6 +39,44 @@ pub struct IconChange {
 	pub effect: AppSwitchEffect,
 }
 
+/// Names longer than this scroll on the LCD's name line (which shows about 16 characters
+/// before cutting them with an ellipsis).
+const SCROLL_ABOVE: usize = 16;
+/// Characters shown at once while a name scrolls (a bit less than the line holds, since the
+/// font is proportional).
+const SCROLL_WINDOW: usize = 15;
+/// A scrolling name rests this long at its start and at its end.
+const SCROLL_PAUSE: Duration = Duration::from_millis(2000);
+/// Time between two steps of one character.
+const SCROLL_STEP: Duration = Duration::from_millis(250);
+
+/// The part of `name` to show `elapsed` after it appeared, and how long until it changes
+/// (`None`: it never does, the name fits). A long name rests at its start, scrolls one
+/// character at a time to its end, rests, and starts over.
+pub fn scroll(name: &str, elapsed: Duration) -> (String, Option<Duration>) {
+	let chars: Vec<char> = name.chars().collect();
+	if chars.len() <= SCROLL_ABOVE {
+		return (name.to_owned(), None);
+	}
+	let steps = (chars.len() - SCROLL_WINDOW) as u32;
+	let cycle = SCROLL_PAUSE * 2 + SCROLL_STEP * steps;
+	let at = Duration::from_nanos((elapsed.as_nanos() % cycle.as_nanos()) as u64);
+	let (offset, left) = if at < SCROLL_PAUSE {
+		(0, SCROLL_PAUSE - at)
+	} else if at < SCROLL_PAUSE + SCROLL_STEP * steps {
+		let moving = at - SCROLL_PAUSE;
+		let step = (moving.as_nanos() / SCROLL_STEP.as_nanos()) as u32 + 1;
+		// The last step leads to the end pause.
+		(step.min(steps), SCROLL_STEP * step - moving)
+	} else {
+		(steps, cycle - at)
+	};
+	let shown = chars[offset as usize..offset as usize + SCROLL_WINDOW]
+		.iter()
+		.collect();
+	(shown, Some(left))
+}
+
 /// Length of every transition and glide.
 pub const DURATION: Duration = Duration::from_millis(200);
 
@@ -332,6 +370,28 @@ mod tests {
 		normalize(&mut feedback);
 		assert_eq!(feedback["a"], json!({ "value": "x", "opacity": 1.0 }));
 		assert_eq!(feedback["b"]["opacity"], json!(0.33));
+	}
+
+	#[test]
+	fn long_names_scroll() {
+		assert_eq!(
+			scroll("Discord", Duration::from_secs(9)),
+			("Discord".into(), None)
+		);
+		let name = "Minecraft* Forge 1.20.1"; // 23 characters: 8 steps.
+		let at = |ms| scroll(name, Duration::from_millis(ms)).0;
+		assert_eq!(at(0), "Minecraft* Forg");
+		assert_eq!(at(1999), "Minecraft* Forg");
+		assert_eq!(at(2000), "inecraft* Forge");
+		assert_eq!(at(2000 + 7 * 250), "t* Forge 1.20.1");
+		// The end rests, then the name starts over.
+		assert_eq!(at(2000 + 8 * 250 + 1000), "t* Forge 1.20.1");
+		assert_eq!(at(2000 * 2 + 8 * 250), "Minecraft* Forg");
+		// The next change is announced, so the frames can wait for it.
+		assert_eq!(
+			scroll(name, Duration::from_millis(500)).1,
+			Some(Duration::from_millis(1500))
+		);
 	}
 
 	#[test]

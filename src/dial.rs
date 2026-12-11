@@ -87,6 +87,12 @@ pub struct Dial {
 	pub(crate) mute: Option<Tween>,
 	/// A task is sending animation frames (see [`state::redraw`]).
 	pub(crate) animating: bool,
+	/// Number of the animation task that is current: a newer one replaces an older one.
+	pub(crate) animation_task: u64,
+	/// The animation task sleeps longer than a frame (waiting for a scrolling name).
+	pub(crate) animation_slow: bool,
+	/// The long name scrolling on the screen and since when (see [`animation::scroll`]).
+	name_scroll: Option<(String, Instant)>,
 	/// Image last sent for OpenDeck's window (`Some(None)`: the default one).
 	pub(crate) sent_image: Option<Option<state::ActionImage>>,
 	/// Layout and feedback values last sent to the device (see [`state::redraw`]).
@@ -128,6 +134,9 @@ impl Dial {
 			bar: None,
 			mute: None,
 			animating: false,
+			animation_task: 0,
+			animation_slow: false,
+			name_scroll: None,
 			sent_image: None,
 			sent_layout: None,
 			sent: Map::new(),
@@ -272,10 +281,49 @@ impl Dial {
 
 	/// Something on the screen still moves at `now`.
 	pub fn is_animating(&self, now: Instant) -> bool {
+		self.is_moving(now) || self.name_scroll.is_some()
+	}
+
+	/// A transition, a glide or the check animation runs: frames every [`animation::FRAME`].
+	pub(crate) fn is_moving(&self, now: Instant) -> bool {
 		self.confirm.is_some()
 			|| self.transition.as_ref().is_some_and(|t| t.running(now))
 			|| self.bar.as_ref().is_some_and(|t| t.running(now))
 			|| self.mute.as_ref().is_some_and(|t| t.running(now))
+	}
+
+	/// How long the animation task may wait before the next frame: one frame while things
+	/// move, else until a scrolling name takes its next step.
+	pub fn frame_delay(&self, now: Instant) -> Duration {
+		match &self.name_scroll {
+			Some((name, started)) if !self.is_moving(now) => {
+				let (_, next) = animation::scroll(name, now.saturating_duration_since(*started));
+				next.unwrap_or(animation::FRAME).max(animation::FRAME)
+			}
+			_ => animation::FRAME,
+		}
+	}
+
+	/// The part of `name` the screen shows at `now`: all of it, or a scrolling window of a
+	/// long one. Screens without a name call nothing, which ends the scrolling
+	/// (`state::screen_for` takes [`Dial::take_name_scroll`] first).
+	pub fn shown_name(
+		&mut self,
+		name: &str,
+		now: Instant,
+		previous: Option<(String, Instant)>,
+	) -> String {
+		let started = previous
+			.filter(|(shown, _)| shown == name)
+			.map_or(now, |(_, started)| started);
+		let (shown, next) = animation::scroll(name, now.saturating_duration_since(started));
+		self.name_scroll = next.map(|_| (name.to_owned(), started));
+		shown
+	}
+
+	/// The scrolling state, cleared until [`Dial::shown_name`] sets it again.
+	pub fn take_name_scroll(&mut self) -> Option<(String, Instant)> {
+		self.name_scroll.take()
 	}
 
 	/// End the "output changed" screen once it has been shown long enough.
