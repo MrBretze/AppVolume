@@ -94,8 +94,11 @@ Click a dial in OpenDeck to open its settings.
 
 - **This dial**: what it controls (one application, or automatic by position; the
   focused application; a list of applications; an audio device; a list of devices), what a
-  click does (next application or device, or mute / unmute), and the effect when it changes
-  application: zoom, crossfade, slide left or slide up. The list of apps and devices updates
+  click does (next application or device, or mute / unmute), the effect when it changes
+  application (zoom, crossfade, slide left or slide up), and **Switch when silent**: when its
+  app stops playing (or its device is unplugged) for 3 s, the dial goes to another one that
+  plays, preferably one no other dial shows, and keeps it. A list dial stays within its
+  list; a Focused dial already keeps the last app that played. The list of apps and devices updates
   while the settings are open.
 - **All dials**: volume step, fine step (dial held down), maximum volume (Linux, up to
   150 %), long-press duration, output-mode timeout, screen language (automatic, English,
@@ -103,8 +106,20 @@ Click a dial in OpenDeck to open its settings.
 
 ## Application names
 
-Some apps report an unclear name to the audio server (Discord: "WEBRTC VoiceEngine", KDE:
-"plasmashell"). `app-names.json` in the plugin folder maps them to the name to show:
+An app with a window is shown with the **window's title and icon** ("Minecraft* Forge
+1.20.1" with the modpack's icon), on Windows and on Linux with KDE Plasma. A title longer
+than 32 characters (twice what the screen shows, such as a web page in a browser) gives way
+to the app's own name; the window's icon stays. The plugin ties the audio to the window by process, even across Flatpak
+sandboxes (Minecraft started from the Prism Launcher Flatpak), else by app (Flatpak app id,
+executable). A name set in `app-names.json` still wins.
+
+Without a window, some apps report the name of the engine they play through rather than
+their own: Musify says "mpv" (libmpv), Minecraft says "Java". On Linux the plugin then shows
+the name the app's desktop file gives it, as the taskbar does ("Musify", "Prism Launcher"),
+else its executable.
+
+Other apps report an unclear name (Discord: "WEBRTC VoiceEngine", KDE: "plasmashell").
+`app-names.json` in the plugin folder maps them to the name to show:
 
 ```json
 "names": {
@@ -173,7 +188,8 @@ Wayland gives no application the window in the foreground, so the Focused mode w
 **KDE Plasma** only (5 or 6, Wayland or X11). The plugin loads a small KWin script,
 `kwin-focus.js` (written next to the plugin binary), which sends the active window's
 process id, window class and desktop file name over the session D-Bus at each window
-change; the plugin reads those messages with `busctl monitor`. Inside the OpenDeck
+change, and the open windows with their title (for app names and icons, see [Application
+names](#application-names)); the plugin reads those messages with `busctl monitor`. Inside the OpenDeck
 Flatpak, `busctl` runs on the host through `flatpak-spawn --host`, which the OpenDeck
 Flatpak allows: no extra permission is needed. On other desktops the setting says that
 the focused application cannot be detected.
@@ -238,8 +254,13 @@ settings to log every dial event; they include application names, so share them 
   application on Linux](#focused-application-on-linux)) and runs `busctl` on the host, to
   call KWin's scripting interface and watch for the script's messages. Only messages sent
   by KWin are used. Another program of the same user could see those messages (which
-  window is active), as it could ask KWin itself.
-- On Windows, Focused mode reads which window is in the foreground and its process.
+  window is active, window titles), as it could ask KWin itself. To tie a window to its
+  app's audio it reads `/proc/<pid>/status` and `/proc/<pid>/cgroup` of the window's process
+  (on the host through `flatpak-spawn --host cat` inside the Flatpak), and for an X11 window
+  without a desktop file it reads the window's icon with `xprop` (a fixed script, the window
+  class and process id passed as arguments).
+- On Windows, it reads which window is in the foreground, the titles of the apps' windows
+  and their icons.
 - On Windows, output routing and setting the default device call undocumented Windows APIs
   (see [Platform support](#platform-support)).
 

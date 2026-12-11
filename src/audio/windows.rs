@@ -7,7 +7,7 @@
 
 use super::{
 	AppStream, AudioBackend, AudioError, AudioResult, DeviceKind, DeviceLevel, Flow, IconHint,
-	OutputDevice, SYSTEM_KEY, Volume, group_streams,
+	OutputDevice, SYSTEM_KEY, Volume, WindowIcon, group_streams,
 };
 
 use crate::names::{self, Mapped};
@@ -94,7 +94,19 @@ impl AudioBackend for WasapiBackend {
 					Some(Mapped::Name(name)) => Some(name),
 					_ => None,
 				};
+				// The app's window: its title and icon name the app first (an
+				// `app-names.json` name, chosen by the user, still wins).
+				let window = (!s.system)
+					.then(|| {
+						crate::focus::window_of(&crate::focus::WindowQuery {
+							app_id: None,
+							pids: &[s.pid],
+							names: &[s.key()],
+						})
+					})
+					.flatten();
 				let name = mapped
+					.or_else(|| window.as_ref().and_then(|w| super::window_name(&w.title)))
 					.or_else(|| s.display_name.clone())
 					.or_else(|| s.exe.as_deref().and_then(file_description))
 					.or_else(|| {
@@ -115,7 +127,13 @@ impl AudioBackend for WasapiBackend {
 					icon: IconHint {
 						names: Vec::new(),
 						exe_path: s.exe.clone(),
-						may_change: false,
+						// The window comes and goes: reload the icon when it does.
+						may_change: true,
+						window: window.map(|w| WindowIcon {
+							desktop: String::new(),
+							class: String::new(),
+							pid: w.pid,
+						}),
 					},
 					volume,
 					muted,

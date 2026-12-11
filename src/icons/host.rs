@@ -6,14 +6,9 @@
 //! host (`flatpak-spawn --host`). The plugin uses that only to list and read these files.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
 
-/// A host command that takes longer is abandoned.
-const TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest listing accepted from [`LIST_SCRIPT`].
 const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;
 /// Where the listed files must be: the Flatpak export directories.
@@ -143,47 +138,9 @@ pub fn read(path: &Path) -> Option<Vec<u8>> {
 
 /// Run a command on the host and return its output, or `None` if it fails, hangs or
 /// prints more than `max_bytes`.
+/// Run a command on the host (only used inside the sandbox, see [`needed`]).
 fn run(args: &[&str], max_bytes: u64) -> Option<Vec<u8>> {
-	let mut child = Command::new("flatpak-spawn")
-		.arg("--host")
-		.args(args)
-		.stdin(Stdio::null())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.spawn()
-		.map_err(|error| log::warn!("flatpak-spawn: {error}"))
-		.ok()?;
-	// Read on another thread so that a full pipe cannot block the timeout.
-	let mut stdout = child.stdout.take()?;
-	let reader = std::thread::spawn(move || {
-		let mut out = Vec::new();
-		// One byte more than allowed, to tell a full output from a cut one.
-		(&mut stdout)
-			.take(max_bytes + 1)
-			.read_to_end(&mut out)
-			.map(|_| out)
-	});
-	let started = Instant::now();
-	let status = loop {
-		match child.try_wait() {
-			Ok(Some(status)) => break status,
-			Ok(None) if started.elapsed() < TIMEOUT => {
-				std::thread::sleep(Duration::from_millis(20))
-			}
-			_ => {
-				log::warn!("flatpak-spawn {args:?} did not finish, giving up");
-				let _ = child.kill();
-				let _ = child.wait();
-				return None;
-			}
-		}
-	};
-	let out = reader.join().ok()?.ok()?;
-	if out.len() as u64 > max_bytes {
-		log::warn!("flatpak-spawn {args:?}: output too large, ignored");
-		return None;
-	}
-	status.success().then_some(out)
+	crate::host::output(args, max_bytes)
 }
 
 #[cfg(test)]

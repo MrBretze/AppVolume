@@ -72,6 +72,8 @@
 		"appSwitchEffect.crossfade": "Crossfade",
 		"appSwitchEffect.slideLeft": "Slide left",
 		"appSwitchEffect.slideUp": "Slide up",
+		"autoSwitch": "Switch when silent",
+		"hint.autoSwitch": "When the application stops playing (or the device is unplugged) for a few seconds, go to another one that plays.",
 		"hint.dial": "Turn: volume. Hold: choose the output device. Tapping the screen works like pressing the dial.",
 		"volumeStep": "Volume step",
 		"fineStep": "Fine step (dial held)",

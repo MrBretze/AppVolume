@@ -6,11 +6,14 @@
 //! calls with their arguments. Inside the OpenDeck Flatpak, both `busctl` commands run on
 //! the host through `flatpak-spawn --host`, which the OpenDeck Flatpak allows.
 
-use super::{Focused, set, set_available};
+use super::{Focused, Window, WindowQuery, set, set_available};
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +33,86 @@ const RETRY: Duration = Duration::from_secs(10);
 const MAX_LINE: u64 = 64 * 1024;
 /// The script sends three names (window class, desktop file, resource name).
 const MAX_NAMES: usize = 4;
+/// Longest window title kept.
+const MAX_TITLE: usize = 256;
+/// Most windows kept (the script reports closed ones, this only bounds a misbehaving one).
+const MAX_WINDOWS: usize = 512;
+
+/// An open window and when it last became active or changed.
+struct Tracked {
+	window: Window,
+	host_pid: u32,
+	seq: u64,
+}
+
+/// The open windows, by KWin's id.
+static WINDOWS: Mutex<Option<HashMap<String, Tracked>>> = Mutex::new(None);
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// See [`super::window_of`].
+pub fn window_of(query: &WindowQuery) -> Option<Window> {
+	let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+	let windows = windows.as_ref()?;
+	let same_app = |w: &Window| w.app_id.as_deref() == query.app_id;
+	let own_process = |t: &&Tracked| same_app(&t.window) && query.pids.contains(&t.window.pid);
+	let named = |t: &&Tracked| {
+		same_app(&t.window)
+			&& (query.app_id.is_some()
+				|| query.names.iter().any(|name| {
+					[&t.window.class, &t.window.desktop]
+						.iter()
+						.any(|n| !n.is_empty() && n.eq_ignore_ascii_case(name))
+				}))
+	};
+	let latest = |filter: &dyn Fn(&&Tracked) -> bool| {
+		windows
+			.values()
+			.filter(|t| !t.window.title.is_empty())
+			.filter(filter)
+			.max_by_key(|t| t.seq)
+			.map(|t| t.window.clone())
+	};
+	latest(&own_process).or_else(|| latest(&named))
+}
+
+/// The Flatpak app id of a host process and its process id inside its sandbox, from
+/// `/proc/<pid>/status` (`NSpid`) and `/proc/<pid>/cgroup` (`app-flatpak-<id>-<n>.scope`).
+fn resolve(host_pid: u32) -> (Option<String>, u32) {
+	let status = format!("/proc/{host_pid}/status");
+	let cgroup = format!("/proc/{host_pid}/cgroup");
+	let text = if crate::host::sandboxed() {
+		crate::host::output(&["cat", "--", &status, &cgroup], 64 * 1024)
+			.map(|out| String::from_utf8_lossy(&out).into_owned())
+	} else {
+		std::fs::read_to_string(&status)
+			.ok()
+			.map(|s| s + &std::fs::read_to_string(&cgroup).unwrap_or_default())
+	};
+	parse_proc(&text.unwrap_or_default(), host_pid)
+}
+
+fn parse_proc(text: &str, host_pid: u32) -> (Option<String>, u32) {
+	let inner_pid = text
+		.lines()
+		.find_map(|l| l.strip_prefix("NSpid:"))
+		.and_then(|pids| pids.split_whitespace().last()?.parse().ok())
+		.unwrap_or(host_pid);
+	let app_id = text.lines().find_map(|line| {
+		let scope = line.rsplit('/').next()?.strip_suffix(".scope")?;
+		let rest = scope.strip_prefix("app-flatpak-")?;
+		let (id, instance) = rest.rsplit_once('-')?;
+		instance
+			.chars()
+			.all(|c| c.is_ascii_digit())
+			.then(|| id.to_owned())
+	});
+	(app_id, inner_pid)
+}
+
+fn update_windows(f: impl FnOnce(&mut HashMap<String, Tracked>)) {
+	let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+	f(windows.get_or_insert_with(HashMap::new));
+}
 
 type Callback = Arc<dyn Fn() + Send + Sync>;
 
@@ -62,28 +145,8 @@ fn is_plasma() -> bool {
 
 /// `busctl --user …` on the host, from inside the Flatpak sandbox or not.
 fn busctl(args: &[&str]) -> Command {
-	let mut command = if Path::new("/.flatpak-info").exists() {
-		let mut command = Command::new("flatpak-spawn");
-		// --watch-bus: the host process ends with the plugin.
-		command.args(["--host", "--watch-bus", "busctl"]);
-		command
-	} else {
-		Command::new("busctl")
-	};
-	command.args(["--user", "--json=short"]).args(args);
-	command.stdin(Stdio::null()).stderr(Stdio::null());
-	// SAFETY: prctl is async-signal-safe. The child is killed when the thread that started
-	// it ends, which for the monitor is the focus thread, so with the plugin: otherwise
-	// `flatpak-spawn` (and through --watch-bus the host `busctl`) would outlive it.
-	unsafe {
-		command.pre_exec(|| {
-			if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == 0 {
-				Ok(())
-			} else {
-				Err(std::io::Error::last_os_error())
-			}
-		});
-	}
+	let mut command = crate::host::command(&["busctl", "--user", "--json=short"]);
+	command.args(args);
 	command
 }
 
@@ -151,7 +214,7 @@ fn track(on_change: &Callback) -> Result<(), String> {
 	let mut monitor = Monitor(
 		busctl(&[
 			"monitor",
-			&format!("--match=type='method_call',interface='{INTERFACE}',member='activated'"),
+			&format!("--match=type='method_call',interface='{INTERFACE}'"),
 			// KWin restarting loses the script and changes its D-Bus name.
 			"--match=type='signal',member='NameOwnerChanged',arg0='org.kde.KWin'",
 		])
@@ -169,6 +232,8 @@ fn track(on_change: &Callback) -> Result<(), String> {
 	call(&[&scripting[..], &["start"]].concat())?;
 	log::info!("Tracking the focused window through KWin");
 	set_available(true);
+	// The script lists the open windows again.
+	update_windows(HashMap::clear);
 
 	let mut reader = BufReader::new(stdout);
 	let mut line = String::new();
@@ -183,7 +248,67 @@ fn track(on_change: &Callback) -> Result<(), String> {
 			return Ok(());
 		}
 		match parse(&line, &owner) {
-			Some(Message::Focus(focused)) => set(focused, on_change.as_ref()),
+			Some(Message::Focus(mut focused)) => {
+				if let Some(pid) = focused.pid {
+					let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+					let mut sandbox = None;
+					update_windows(|windows| {
+						for tracked in windows.values_mut().filter(|t| t.host_pid == pid) {
+							tracked.seq = seq;
+							sandbox = Some((tracked.window.app_id.clone(), tracked.window.pid));
+						}
+					});
+					// The process id as the audio streams of a Flatpak app report it.
+					let (app_id, inner) = sandbox.unwrap_or_else(|| resolve(pid));
+					focused.app_id = app_id;
+					focused.pid = Some(inner);
+				}
+				set(focused, on_change.as_ref());
+			}
+			Some(Message::Window {
+				id,
+				host_pid,
+				title,
+				class,
+				desktop,
+			}) => {
+				// Resolved once per window: the process does not change.
+				let known = WINDOWS
+					.lock()
+					.unwrap_or_else(|e| e.into_inner())
+					.as_ref()
+					.and_then(|w| w.get(&id))
+					.map(|t| (t.window.app_id.clone(), t.window.pid));
+				let (app_id, pid) = known.unwrap_or_else(|| resolve(host_pid));
+				let window = Window {
+					title,
+					desktop,
+					class,
+					app_id,
+					pid,
+				};
+				let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+				update_windows(|windows| {
+					if windows.len() >= MAX_WINDOWS && !windows.contains_key(&id) {
+						windows.clear();
+					}
+					windows.insert(
+						id,
+						Tracked {
+							window,
+							host_pid,
+							seq,
+						},
+					);
+				});
+				on_change();
+			}
+			Some(Message::Closed(id)) => {
+				update_windows(|windows| {
+					windows.remove(&id);
+				});
+				on_change();
+			}
 			Some(Message::KwinChanged) => {
 				log::info!("KWin restarted: loading the focus script again");
 				return Ok(());
@@ -195,6 +320,15 @@ fn track(on_change: &Callback) -> Result<(), String> {
 
 enum Message {
 	Focus(Focused),
+	/// A window opened or its title changed.
+	Window {
+		id: String,
+		host_pid: u32,
+		title: String,
+		class: String,
+		desktop: String,
+	},
+	Closed(String),
 	/// `org.kde.KWin` changed owner: KWin restarted (or quit).
 	KwinChanged,
 }
@@ -210,13 +344,28 @@ fn parse(line: &str, owner: &str) -> Option<Message> {
 	{
 		return Some(Message::KwinChanged);
 	}
-	if message["sender"] != owner
-		|| message["interface"] != INTERFACE
-		|| message["member"] != "activated"
-	{
+	if message["sender"] != owner || message["interface"] != INTERFACE {
 		return None;
 	}
 	let data = message["payload"]["data"].as_array()?;
+	let text = |i: usize, max: usize| -> Option<String> {
+		Some(data.get(i)?.as_str()?.chars().take(max).collect())
+	};
+	match message["member"].as_str()? {
+		"activated" => {}
+		"window" => {
+			let host_pid = data.first()?.as_u64().and_then(|p| u32::try_from(p).ok())?;
+			return Some(Message::Window {
+				host_pid,
+				id: text(1, 64)?,
+				title: text(2, MAX_TITLE)?,
+				class: text(3, MAX_TITLE)?,
+				desktop: text(4, MAX_TITLE)?,
+			});
+		}
+		"closed" => return Some(Message::Closed(text(0, 64)?)),
+		_ => return None,
+	}
 	let pid = data
 		.first()
 		.and_then(Value::as_u64)
@@ -230,7 +379,11 @@ fn parse(line: &str, owner: &str) -> Option<Message> {
 		.take(MAX_NAMES)
 		.map(|name| name.chars().take(256).collect())
 		.collect();
-	Some(Message::Focus(Focused { pid, names }))
+	Some(Message::Focus(Focused {
+		pid,
+		app_id: None,
+		names,
+	}))
 }
 
 #[cfg(test)]
@@ -263,5 +416,29 @@ mod tests {
 		));
 		let fake = restart.replace("org.freedesktop.DBus\",\"member", ":1.99\",\"member");
 		assert!(parse(&fake, ":1.20").is_none());
+
+		let window = r#"{"type":"method_call","sender":":1.20","interface":"com.mrbretzel.appvolume.Focus","member":"window","payload":{"type":"issss","data":[20926,"{87789c25}","Minecraft* Forge 1.20.1","Minecraft* 1.20.1",""]}}"#;
+		let Some(Message::Window {
+			host_pid, title, ..
+		}) = parse(window, ":1.20")
+		else {
+			panic!("not a window message");
+		};
+		assert_eq!(
+			(host_pid, title.as_str()),
+			(20926, "Minecraft* Forge 1.20.1")
+		);
+	}
+
+	#[test]
+	fn reads_the_sandbox_of_a_process() {
+		let text = "Name:\tjava\nNSpid:\t20926\t557\n0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.prismlauncher.PrismLauncher-760974034.scope\n";
+		assert_eq!(
+			parse_proc(text, 20926),
+			(Some("org.prismlauncher.PrismLauncher".into()), 557)
+		);
+		// Outside Flatpak.
+		let native = "NSpid:\t23141\n0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-code-15984.scope\n";
+		assert_eq!(parse_proc(native, 23141), (None, 23141));
 	}
 }

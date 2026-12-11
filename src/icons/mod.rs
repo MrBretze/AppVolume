@@ -109,21 +109,57 @@ pub fn fallback_icon() -> String {
 		.unwrap_or_default()
 }
 
-/// Icon file chosen for an app, for diagnostics (`--list`).
+/// The name an app's desktop file gives it (Linux; see `linux::desktop_name`).
 #[cfg(target_os = "linux")]
-pub fn icon_file(hint: &IconHint) -> Option<std::path::PathBuf> {
-	linux::find_icon_file(&hint.names)
+pub fn desktop_name(id: &str) -> Option<String> {
+	linux::desktop_name(id)
+}
+
+/// Where an app's icon comes from, for diagnostics (`--list`): a file, or the X11 window.
+#[cfg(target_os = "linux")]
+pub fn icon_source(hint: &IconHint) -> Option<String> {
+	if let Some(window) = &hint.window {
+		if let Some(path) = (!window.desktop.is_empty())
+			.then(|| linux::find_icon_file(std::slice::from_ref(&window.desktop)))
+			.flatten()
+		{
+			return Some(path.display().to_string());
+		}
+		if linux::x11_window_icon(window.pid, &window.class).is_some() {
+			return Some(format!("X11 icon of the window {:?}", window.class));
+		}
+	}
+	linux::find_icon_file(&hint.names).map(|path| path.display().to_string())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn icon_file(_hint: &IconHint) -> Option<std::path::PathBuf> {
+pub fn icon_source(_hint: &IconHint) -> Option<String> {
 	None
 }
 
+/// The app's window icon first (its desktop file, else the icon an X11 window draws), then
+/// the names the app reports.
 #[cfg(target_os = "linux")]
 fn find_icon(hint: &IconHint) -> Option<String> {
-	let path = linux::find_icon_file(&hint.names)?;
-	log::debug!("Icon for {:?}: {}", hint.names, path.display());
+	if let Some(window) = &hint.window {
+		let desktop = (!window.desktop.is_empty())
+			.then(|| icon_from_names(std::slice::from_ref(&window.desktop)))
+			.flatten();
+		if let Some(icon) = desktop {
+			return Some(icon);
+		}
+		if let Some(img) = linux::x11_window_icon(window.pid, &window.class) {
+			log::debug!("Icon for {:?}: X11 window icon", window.class);
+			return Some(to_data_url(&fit(img, ICON_SIZE)));
+		}
+	}
+	icon_from_names(&hint.names)
+}
+
+#[cfg(target_os = "linux")]
+fn icon_from_names(names: &[String]) -> Option<String> {
+	let path = linux::find_icon_file(names)?;
+	log::debug!("Icon for {names:?}: {}", path.display());
 	let bytes = linux::read_icon_file(&path)?;
 	let is_svg = path
 		.extension()
@@ -139,10 +175,14 @@ fn find_icon(hint: &IconHint) -> Option<String> {
 	img.map(|img| to_data_url(&img))
 }
 
+/// The app's window icon first, then the icon of its executable.
 #[cfg(target_os = "windows")]
 fn find_icon(hint: &IconHint) -> Option<String> {
-	let path = hint.exe_path.as_ref()?;
-	let img = windows::extract_exe_icon(path)?;
+	let img = hint
+		.window
+		.as_ref()
+		.and_then(|w| windows::window_icon(w.pid))
+		.or_else(|| windows::extract_exe_icon(hint.exe_path.as_ref()?))?;
 	Some(to_data_url(&fit(img, ICON_SIZE)))
 }
 

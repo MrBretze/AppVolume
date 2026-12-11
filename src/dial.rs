@@ -11,6 +11,7 @@ use crate::config;
 use crate::render::Screen;
 use crate::state::{self, PLUGIN};
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,10 @@ pub struct Dial {
 	per_app: bool,
 	click: ClickAction,
 	app_switch_effect: AppSwitchEffect,
+	/// See [`Settings::auto_switch`].
+	auto_switch: bool,
+	/// Since when the dial's app has not been playing, for [`switch_inactive_dials`].
+	inactive_since: Option<Instant>,
 	/// Which app to show while none was chosen, so dials start on different apps.
 	default_slot: usize,
 	/// Index into the output list while in output mode.
@@ -110,6 +115,8 @@ impl Dial {
 			per_app,
 			click: settings.click,
 			app_switch_effect: settings.app_switch_effect,
+			auto_switch: settings.auto_switch,
+			inactive_since: None,
 			default_slot,
 			output_cursor: 0,
 			press: None,
@@ -342,6 +349,7 @@ impl Dial {
 		self.device_name = settings.device_name.clone();
 		self.click = settings.click;
 		self.app_switch_effect = settings.app_switch_effect;
+		self.auto_switch = settings.auto_switch;
 	}
 
 	fn settings(&self) -> Settings {
@@ -355,6 +363,7 @@ impl Dial {
 			device_name: self.device_name.clone(),
 			click: self.click,
 			app_switch_effect: self.app_switch_effect,
+			auto_switch: self.auto_switch,
 		}
 	}
 }
@@ -660,6 +669,89 @@ async fn apply_output(instance: &Instance) {
 }
 
 /// Leave output mode on dials that have been idle for a while.
+/// How long a dial's app must stay silent before [`switch_inactive_dials`] moves it on,
+/// so that a pause between two songs does not.
+const AUTO_SWITCH_DELAY: Duration = Duration::from_secs(3);
+
+impl Dial {
+	/// Auto-switch: the entry to move to once the dial's app has been silent (or its device
+	/// unplugged) for [`AUTO_SWITCH_DELAY`]: the first of its [`Dial::cycle`] that no other
+	/// dial shows (`taken`), else the first.
+	fn switch_target<'a>(
+		&mut self,
+		apps: &'a [AppStream],
+		taken: &HashSet<String>,
+		now: Instant,
+	) -> Option<&'a AppStream> {
+		let silent = self.auto_switch
+			&& self.mode == Mode::Volume
+			&& self.dial_mode() != DialMode::Focused
+			&& self.selected_app(apps).is_none()
+			&& self.remembered_app(apps).is_some();
+		if !silent {
+			self.inactive_since = None;
+			return None;
+		}
+		let since = *self.inactive_since.get_or_insert(now);
+		if now.saturating_duration_since(since) < AUTO_SWITCH_DELAY {
+			return None;
+		}
+		let cycle = self.cycle(apps);
+		let target = cycle
+			.iter()
+			.find(|a| !taken.contains(&a.key))
+			.or(cycle.first())
+			.copied()?;
+		self.inactive_since = None;
+		Some(target)
+	}
+}
+
+/// Dials with the auto-switch option whose app stopped playing move to another one that
+/// plays, and save it (see [`Settings::auto_switch`]).
+pub async fn switch_inactive_dials() {
+	let apps = PLUGIN.apps();
+	let now = Instant::now();
+	// Copy the ids first: never `get_mut` while iterating `PLUGIN.dials`.
+	let ids: Vec<String> = PLUGIN.dials.iter().map(|d| d.key().clone()).collect();
+	let mut taken: HashSet<String> = ids
+		.iter()
+		.filter_map(|id| {
+			PLUGIN
+				.dials
+				.get(id)?
+				.selected_app(&apps)
+				.map(|a| a.key.clone())
+		})
+		.collect();
+	let mut switched = Vec::new();
+	for id in ids {
+		let Some(mut dial) = PLUGIN.dials.get_mut(&id) else {
+			continue;
+		};
+		if let Some(app) = dial.switch_target(&apps, &taken, now) {
+			log::debug!(
+				"Auto-switch {id}: {} stopped, now {}",
+				dial.remembered_app(&apps)
+					.map(|(k, _)| k)
+					.unwrap_or_default(),
+				app.key
+			);
+			taken.insert(app.key.clone());
+			dial.choose(app);
+			switched.push((id.clone(), dial.settings()));
+		}
+	}
+	for (id, settings) in switched {
+		if let Some(instance) = openaction::get_instance(id).await {
+			if let Err(error) = instance.set_settings(&settings).await {
+				log::warn!("Could not save the new app: {error}");
+			}
+			state::redraw(&instance).await;
+		}
+	}
+}
+
 pub fn expire_output_modes() {
 	let timeout = config::get().output_timeout();
 	for mut dial in PLUGIN.dials.iter_mut() {
@@ -758,6 +850,51 @@ mod tests {
 			Some(("output:default".into(), "Speakers".into()))
 		);
 		assert_eq!(dial.grid_keys().unwrap().len(), 3);
+	}
+
+	#[test]
+	fn silent_apps_switch_after_a_delay() {
+		let apps = [app("discord"), app("spotify"), app("zen")];
+		let settings = Settings {
+			app: Some("vlc".into()),
+			auto_switch: true,
+			..Settings::default()
+		};
+		let mut dial = Dial::new(&settings, 0, true);
+		let taken: HashSet<String> = ["discord".to_owned()].into();
+		let now = Instant::now();
+		// VLC stopped: nothing before the delay.
+		assert!(dial.switch_target(&apps, &taken, now).is_none());
+		let later = now + AUTO_SWITCH_DELAY;
+		// Then the first app that no other dial shows.
+		assert_eq!(
+			dial.switch_target(&apps, &taken, later).unwrap().key,
+			"spotify"
+		);
+		dial.choose(&apps[1]);
+		assert_eq!(dial.selected_app(&apps).unwrap().key, "spotify");
+		// A playing app does not move.
+		assert!(
+			dial.switch_target(&apps, &taken, later + AUTO_SWITCH_DELAY)
+				.is_none()
+		);
+
+		// Without the option, or in Focused mode, the dial stays.
+		for settings in [
+			Settings {
+				app: Some("vlc".into()),
+				..Settings::default()
+			},
+			Settings {
+				mode: DialMode::Focused,
+				auto_switch: true,
+				..Settings::default()
+			},
+		] {
+			let mut dial = Dial::new(&settings, 0, true);
+			dial.switch_target(&apps, &taken, now);
+			assert!(dial.switch_target(&apps, &taken, later).is_none());
+		}
 	}
 
 	#[test]

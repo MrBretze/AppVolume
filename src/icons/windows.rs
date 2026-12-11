@@ -3,12 +3,16 @@
 use std::path::Path;
 
 use image::RgbaImage;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
 	BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
 	GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
 };
 use windows::Win32::UI::Shell::SHDefExtractIconW;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+	DestroyIcon, GCLP_HICON, GetClassLongPtrW, GetIconInfo, HICON, ICON_BIG, ICONINFO,
+	SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+};
 use windows::core::HSTRING;
 
 /// Requested icon size (the shell picks the closest one in the file).
@@ -28,6 +32,38 @@ pub fn extract_exe_icon(exe: &Path) -> Option<RgbaImage> {
 		let image = icon_to_rgba(icon);
 		let _ = DestroyIcon(icon);
 		image
+	}
+}
+
+/// The icon of the app window of process `pid` (the one its title came from), as the
+/// taskbar shows it: the window's own big icon, else its class icon.
+pub fn window_icon(pid: u32) -> Option<RgbaImage> {
+	let query = crate::focus::WindowQuery {
+		app_id: None,
+		pids: &[pid],
+		names: &[],
+	};
+	let window = crate::focus::windows::find_window(&query)?;
+	let mut result = 0usize;
+	// SAFETY: queries on a live window handle; the icons belong to the window or its class
+	// and are not destroyed here. A hung window is given up after 100 ms.
+	unsafe {
+		let sent = SendMessageTimeoutW(
+			window.hwnd,
+			WM_GETICON,
+			WPARAM(ICON_BIG as usize),
+			LPARAM(0),
+			SMTO_ABORTIFHUNG,
+			100,
+			Some(&mut result),
+		);
+		if sent.0 == 0 || result == 0 {
+			result = GetClassLongPtrW(window.hwnd, GCLP_HICON);
+		}
+		if result == 0 {
+			return None;
+		}
+		icon_to_rgba(HICON(result as *mut core::ffi::c_void))
 	}
 }
 

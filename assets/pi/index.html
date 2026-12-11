@@ -97,6 +97,13 @@
 			<option value="slideUp" data-i18n="appSwitchEffect.slideUp">Slide up</option>
 		</select>
 	</div>
+	<div id="autoSwitchBlock">
+		<div class="row">
+			<label for="autoSwitch" data-i18n="autoSwitch">Switch when silent</label>
+			<input type="checkbox" id="autoSwitch" />
+		</div>
+		<p class="hint" data-i18n="hint.autoSwitch">When the application stops playing (or the device is unplugged) for a few seconds, go to another one that plays.</p>
+	</div>
 	<p class="hint" data-i18n="hint.dial">Turn: volume. Hold: choose the output device. Tapping the screen works like pressing the dial.</p>
 
 	<h3 data-i18n="section.all">All dials</h3>
@@ -383,6 +390,8 @@ function showMode() {
 	next.textContent = mode.startsWith("device")
 		? (t("click.nextDevice") ?? "Next device")
 		: (t("click.nextApp") ?? next.dataset.fallback);
+	// A focused dial already keeps the last app that played.
+	$("autoSwitchBlock").classList.toggle("hidden", mode === "focused");
 	// A focused dial has no other app to go to: its click mutes.
 	$("clickRow").classList.toggle("hidden", mode === "focused");
 }
@@ -395,6 +404,7 @@ function showDialSettings() {
 	renderDeviceList();
 	$("click").value = dialSettings.click || "nextApp";
 	$("appSwitchEffect").value = dialSettings.appSwitchEffect || "zoom";
+	$("autoSwitch").checked = !!dialSettings.autoSwitch;
 }
 
 function showGlobalSettings() {
@@ -439,6 +449,10 @@ $("app").addEventListener("change", () => {
 });
 $("click").addEventListener("change", () => {
 	dialSettings.click = $("click").value;
+	saveDialSettings();
+});
+$("autoSwitch").addEventListener("change", () => {
+	dialSettings.autoSwitch = $("autoSwitch").checked;
 	saveDialSettings();
 });
 $("appSwitchEffect").addEventListener("change", () => {

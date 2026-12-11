@@ -4,6 +4,8 @@ mod audio;
 mod config;
 mod dial;
 mod focus;
+#[cfg(target_os = "linux")]
+mod host;
 mod i18n;
 mod icons;
 mod names;
@@ -24,15 +26,25 @@ const EVENT_DEBOUNCE: Duration = Duration::from_millis(50);
 
 /// `appvolume --list`: print what the plugin sees, to check audio and icon access by hand.
 fn print_diagnostics() {
+	// Window titles and icons name apps: track the windows first, as the plugin does.
+	focus::start(std::sync::Arc::new(|| {}));
+	let started = Instant::now();
+	while !focus::available() && started.elapsed() < Duration::from_secs(3) {
+		std::thread::sleep(Duration::from_millis(50));
+	}
+	if focus::available() {
+		// The script lists the open windows right after it starts.
+		std::thread::sleep(Duration::from_millis(800));
+	}
 	let backend = audio::backend();
 	match backend.apps() {
 		Ok(apps) if apps.is_empty() => println!("No application is playing audio."),
 		Ok(apps) => {
 			for app in apps {
 				let rendered = icons::app_icon(&app.icon) != icons::fallback_icon();
-				let icon = match (icons::icon_file(&app.icon), rendered) {
-					(Some(path), true) => format!("icon {}", path.display()),
-					(Some(path), false) => format!("icon {} (unreadable)", path.display()),
+				let icon = match (icons::icon_source(&app.icon), rendered) {
+					(Some(source), true) => format!("icon {source}"),
+					(Some(source), false) => format!("icon {source} (unreadable)"),
 					(None, true) => "icon found".to_owned(),
 					(None, false) => "no icon found".to_owned(),
 				};
@@ -190,6 +202,7 @@ async fn main() -> OpenActionResult<()> {
 		loop {
 			state::refresh().await;
 			dial::expire_output_modes();
+			dial::switch_inactive_dials().await;
 			if last_full_redraw.elapsed() > FULL_REDRAW_INTERVAL {
 				state::forget_all_sent();
 				last_full_redraw = Instant::now();

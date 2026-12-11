@@ -72,6 +72,8 @@
 		"appSwitchEffect.crossfade": "Fondu enchaîné",
 		"appSwitchEffect.slideLeft": "Glisser à gauche",
 		"appSwitchEffect.slideUp": "Glisser vers le haut",
+		"autoSwitch": "Basculer si inactive",
+		"hint.autoSwitch": "Quand l'application ne joue plus (ou que le périphérique est débranché) pendant quelques secondes, passer à une autre qui joue.",
 		"hint.dial": "Tourner : volume. Maintenir : choix de la sortie audio. Toucher l'écran revient à appuyer sur la molette.",
 		"volumeStep": "Pas du volume",
 		"fineStep": "Pas fin (molette enfoncée)",

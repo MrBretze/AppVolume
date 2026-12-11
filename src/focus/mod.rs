@@ -5,6 +5,9 @@
 //!   D-Bus (see `kwin.rs`). Other desktops have no API for the active window under Wayland.
 //! - Windows: the foreground window, polled.
 //! - macOS: not tracked (the dials control output devices there).
+//!
+//! The same sources tell which window an app's audio comes from ([`window_of`]): its
+//! title and icon name the app on the dial.
 
 use crate::audio::{AppStream, SYSTEM_KEY, is_device_key};
 
@@ -15,14 +18,63 @@ use std::sync::{Arc, RwLock};
 #[cfg(target_os = "linux")]
 mod kwin;
 #[cfg(target_os = "windows")]
-mod windows;
+pub(crate) mod windows;
 
 /// The focused window's process and the names it reports (Linux: window class and
 /// desktop file; Windows: executable name).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Focused {
+	/// The window's process id as the process sees it (inside its sandbox for a Flatpak
+	/// app, like audio streams report it).
 	pub pid: Option<u32>,
+	/// Flatpak app id of that process: process ids inside two sandboxes can be equal.
+	pub app_id: Option<String>,
 	pub names: Vec<String>,
+}
+
+/// An app's window, whose title and icon name the app on the dial.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+	pub title: String,
+	/// Desktop file id (Linux), which names the window's icon.
+	pub desktop: String,
+	/// Window class (X11 `WM_CLASS`, Wayland app id).
+	pub class: String,
+	/// Flatpak app id of the window's process.
+	pub app_id: Option<String>,
+	/// The window's process id, as that process sees it: inside its sandbox for a Flatpak
+	/// app, like the process ids audio streams report.
+	pub pid: u32,
+}
+
+/// What ties an audio stream to its window.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub struct WindowQuery<'a> {
+	/// Flatpak app id of the stream's process (Linux).
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+	pub app_id: Option<&'a str>,
+	/// Process ids the stream reports.
+	pub pids: &'a [u32],
+	/// Names it reports (executable…), for apps outside Flatpak whose audio comes from
+	/// another process than their window.
+	pub names: &'a [String],
+}
+
+/// The window an app's audio comes from: one of its processes' windows, else (Linux) a
+/// window of the same Flatpak app or whose class or desktop file is one of its names. The
+/// most recently active or changed one wins. (macOS dials control devices: no windows.)
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn window_of(query: &WindowQuery) -> Option<Window> {
+	#[cfg(target_os = "linux")]
+	return kwin::window_of(query);
+	#[cfg(target_os = "windows")]
+	return windows::window_of(query);
+	#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+	{
+		let _ = query;
+		None
+	}
 }
 
 static CURRENT: RwLock<Option<Focused>> = RwLock::new(None);
@@ -94,18 +146,36 @@ pub fn matches(app: &AppStream, focused: &Focused) -> bool {
 	if app.key == SYSTEM_KEY || is_device_key(&app.key) {
 		return false;
 	}
-	if focused.pid.is_some_and(|pid| app.pids.contains(&pid)) {
+	let same_sandbox = focused.app_id.as_ref().is_none_or(|id| {
+		app.reported
+			.iter()
+			.any(|name| name.eq_ignore_ascii_case(id))
+	});
+	if same_sandbox && focused.pid.is_some_and(|pid| app.pids.contains(&pid)) {
 		return true;
 	}
-	let app_forms: HashSet<String> = std::iter::once(&app.key)
+	// The name shown counts too: the one `app-names.json` or a desktop file gives.
+	let app_forms: HashSet<String> = [&app.key, &app.name]
+		.into_iter()
 		.chain(&app.reported)
 		.flat_map(|name| forms(name))
 		.collect();
 	focused
 		.names
 		.iter()
-		.flat_map(|name| forms(name))
+		.flat_map(|name| forms(name).into_iter().chain(first_word(name)))
 		.any(|form| app_forms.contains(&form))
+}
+
+/// The first word of a window class that holds a title ("Factorio 1.1.110" →
+/// "factorio"), when there is more after it.
+fn first_word(name: &str) -> Option<String> {
+	let word: String = name
+		.chars()
+		.take_while(|c| c.is_alphanumeric())
+		.flat_map(char::to_lowercase)
+		.collect();
+	(word.chars().count() >= 4 && word.len() < name.len()).then_some(word)
 }
 
 #[cfg(test)]
@@ -129,6 +199,7 @@ mod tests {
 	fn focused(pid: Option<u32>, names: &[&str]) -> Focused {
 		Focused {
 			pid,
+			app_id: None,
 			names: names.iter().map(|s| (*s).to_owned()).collect(),
 		}
 	}
@@ -151,6 +222,27 @@ mod tests {
 		assert!(matches(&chrome, &focused(None, &["Google-chrome"])));
 		// Reverse-DNS desktop file of a native app.
 		assert!(matches(&firefox, &focused(None, &["org.mozilla.firefox"])));
+		// A game whose window class is its title, under the name the app is shown with.
+		let mut game = app("java", &["java"], &[2]);
+		game.name = "Minecraft".into();
+		assert!(matches(
+			&game,
+			&focused(Some(14431), &["Minecraft* 1.20.1"])
+		));
+		assert!(!matches(&firefox, &focused(None, &["Minecraft* 1.20.1"])));
+		// The same process id inside another Flatpak sandbox is another app.
+		let zen = app("zen", &["app.zen_browser.zen", "zen"], &[2]);
+		let musify = Focused {
+			pid: Some(2),
+			app_id: Some("com.gokadzev.musify".into()),
+			names: Vec::new(),
+		};
+		assert!(!matches(&zen, &musify));
+		let zen_window = Focused {
+			app_id: Some("app.zen_browser.zen".into()),
+			..musify
+		};
+		assert!(matches(&zen, &zen_window));
 		// Same process.
 		assert!(matches(&firefox, &focused(Some(3000), &["something-else"])));
 		// System sounds never follow the focus.

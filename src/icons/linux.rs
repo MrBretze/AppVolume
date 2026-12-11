@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use image::RgbaImage;
+
 use super::{ICON_SIZE, MAX_ICON_BYTES, host};
 
 /// Fallback theme of every theme (icon theme specification).
@@ -30,6 +32,80 @@ struct DesktopIcons {
 	/// Executable from `Exec=`: weaker, because launchers share one (every Steam game
 	/// runs `steam steam://rungameid/…`).
 	by_exec: HashMap<String, String>,
+	/// `Name=` of each desktop file, keyed by its lowercase id ("com.gokadzev.musify").
+	names: HashMap<String, String>,
+}
+
+/// Prints the `_NET_WM_ICON` of the X11 window whose `_NET_WM_PID` is `$1` and whose
+/// `WM_CLASS` contains `$2` (windows of XWayland apps, such as Minecraft). The pid and class
+/// come in as arguments, never as part of the script.
+const X11_ICON_SCRIPT: &str = r#"
+command -v xprop >/dev/null || exit 1
+for w in $(xprop -root _NET_CLIENT_LIST | sed -n 's/.*# //p' | tr ',' ' '); do
+	info=$(xprop -id "$w" _NET_WM_PID WM_CLASS 2>/dev/null) || continue
+	printf '%s
+' "$info" | grep -qxF "_NET_WM_PID(CARDINAL) = $1" || continue
+	case "$info" in
+		*""$2""*) xprop -id "$w" -notype 32c _NET_WM_ICON; exit 0 ;;
+	esac
+done
+exit 1
+"#;
+/// Largest `xprop` output read: icons up to 256 px in every size, as decimal text.
+const MAX_X11_ICON_TEXT: u64 = 4 * 1024 * 1024;
+
+/// The icon an X11 window draws itself (`_NET_WM_ICON`), its largest size up to 256 px.
+pub fn x11_window_icon(pid: u32, class: &str) -> Option<RgbaImage> {
+	if class.is_empty() {
+		return None;
+	}
+	let pid = pid.to_string();
+	let out = crate::host::output(
+		&["sh", "-c", X11_ICON_SCRIPT, "sh", &pid, class],
+		MAX_X11_ICON_TEXT,
+	)?;
+	parse_net_wm_icon(&String::from_utf8_lossy(&out))
+}
+
+/// `_NET_WM_ICON = w, h, ARGB…, w, h, ARGB…` → the largest icon up to 256 px.
+fn parse_net_wm_icon(text: &str) -> Option<RgbaImage> {
+	let (_, values) = text.split_once('=')?;
+	let values: Vec<u32> = values
+		.split(|c: char| c == ',' || c.is_whitespace())
+		.filter(|v| !v.is_empty())
+		.map(str::parse)
+		.collect::<Result<_, _>>()
+		.ok()?;
+	let mut icons = Vec::new();
+	let mut rest = &values[..];
+	while let [w, h, tail @ ..] = rest {
+		let (w, h) = (*w, *h);
+		let len = (w as usize).checked_mul(h as usize)?;
+		if w == 0 || h == 0 || w > 1024 || h > 1024 || tail.len() < len {
+			break;
+		}
+		icons.push((w, h, &tail[..len]));
+		rest = &tail[len..];
+	}
+	let (w, h, pixels) = icons
+		.iter()
+		.filter(|(w, _, _)| *w <= 256)
+		.max_by_key(|(w, _, _)| *w)
+		.or_else(|| icons.iter().min_by_key(|(w, _, _)| *w))?;
+	let rgba = pixels
+		.iter()
+		.flat_map(|argb| {
+			let [a, r, g, b] = argb.to_be_bytes();
+			[r, g, b, a]
+		})
+		.collect();
+	RgbaImage::from_raw(*w, *h, rgba)
+}
+
+/// The name an app's desktop file gives it (as the taskbar shows it), from its desktop file
+/// id, which is the Flatpak app id for Flatpak apps.
+pub fn desktop_name(id: &str) -> Option<String> {
+	DESKTOP_ICONS.names.get(&id.to_lowercase()).cloned()
 }
 
 pub fn find_icon_file(names: &[String]) -> Option<PathBuf> {
@@ -395,10 +471,15 @@ fn index_desktop_files() -> DesktopIcons {
 fn index_desktop_entry(path: &Path, contents: &str, map: &mut DesktopIcons) {
 	let mut in_main_section = false;
 	let mut icon = None;
+	let mut name = None;
 	let mut keys = Vec::new();
 	let mut exec_key = None;
-	if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-		keys.push(stem.to_lowercase());
+	let stem = path
+		.file_stem()
+		.and_then(|s| s.to_str())
+		.map(str::to_lowercase);
+	if let Some(stem) = &stem {
+		keys.push(stem.clone());
 	}
 	for line in contents.lines() {
 		let line = line.trim();
@@ -415,12 +496,17 @@ fn index_desktop_entry(path: &Path, contents: &str, map: &mut DesktopIcons) {
 		let value = value.trim();
 		match key.trim() {
 			"Icon" => icon = Some(value.to_owned()),
+			// The untranslated name: app names are brands ("Musify", "Prism Launcher").
+			"Name" => name = Some(value.chars().take(64).collect::<String>()),
 			"StartupWMClass" => keys.push(value.to_lowercase()),
 			"Exec" => {
 				exec_key = exec_binary(value).map(|b| b.to_lowercase());
 			}
 			_ => {}
 		}
+	}
+	if let (Some(stem), Some(name)) = (stem, name.filter(|n| !n.is_empty())) {
+		map.names.insert(stem, name);
 	}
 	if let Some(icon) = icon.filter(|i| !i.is_empty()) {
 		if let Some(key) = exec_key {
@@ -501,6 +587,19 @@ mod tests {
 	}
 
 	#[test]
+	fn reads_x11_window_icons() {
+		// A 1×1 red and a 2×1 blue-green icon: the larger wins.
+		let text = "_NET_WM_ICON = 1, 1, 4294901760, 2, 1, 4278190335, 4278255360\n";
+		let icon = parse_net_wm_icon(text).unwrap();
+		assert_eq!(icon.dimensions(), (2, 1));
+		assert_eq!(icon.get_pixel(0, 0).0, [0, 0, 255, 255]);
+		assert_eq!(icon.get_pixel(1, 0).0, [0, 255, 0, 255]);
+		assert!(parse_net_wm_icon("_NET_WM_ICON:  not found.").is_none());
+		// Truncated data is not read past.
+		assert!(parse_net_wm_icon("_NET_WM_ICON = 4, 4, 1, 2").is_none());
+	}
+
+	#[test]
 	fn desktop_entry_maps_exec_and_wm_class() {
 		let mut map = DesktopIcons::default();
 		let contents = "[Desktop Entry]\nName=Foo\nExec=/opt/foo/foo-bin %U\nIcon=foo-icon\nStartupWMClass=FooApp\n[Desktop Action new]\nIcon=other\n";
@@ -516,6 +615,13 @@ mod tests {
 		assert_eq!(
 			map.by_exec.get("foo-bin").map(String::as_str),
 			Some("foo-icon")
+		);
+		// The name of the main section, not of an action.
+		let contents = "[Desktop Entry]\nName=Foo\nName[fr]=Fou\n[Desktop Action new]\nName=New\n";
+		index_desktop_entry(Path::new("/x/org.foo.Foo.desktop"), contents, &mut map);
+		assert_eq!(
+			map.names.get("org.foo.foo").map(String::as_str),
+			Some("Foo")
 		);
 	}
 }

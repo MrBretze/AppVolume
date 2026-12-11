@@ -226,6 +226,7 @@ pub fn device_entries(flow: Flow, mut levels: Vec<DeviceLevel>) -> Vec<AppStream
 			exe_path: None,
 			// The default device changes; a jack switches to headphones.
 			may_change: true,
+			window: None,
 		},
 		volume: level.volume,
 		muted: level.muted,
@@ -244,6 +245,17 @@ pub fn device_entries(flow: Flow, mut levels: Vec<DeviceLevel>) -> Vec<AppStream
 				.map(|l| entry(l, format!("{}{}", flow.prefix(), l.id))),
 		)
 		.collect()
+}
+
+/// Longest window title used as an app's name: twice what the LCD's name line shows
+/// (~16 characters, cut with an ellipsis). A longer one (a web page in a browser) gives way
+/// to the app's own name.
+const MAX_WINDOW_NAME: usize = 32;
+
+/// A window title short enough to name its app (see [`MAX_WINDOW_NAME`]).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn window_name(title: &str) -> Option<String> {
+	(title.chars().count() <= MAX_WINDOW_NAME).then(|| title.to_owned())
 }
 
 /// Name to show for an app: system sounds get the translated "System".
@@ -290,6 +302,18 @@ pub struct IconHint {
 	/// default device, a built-in output switches to headphones): reload it whenever the
 	/// hint changes. Other icons are loaded once per key.
 	pub may_change: bool,
+	/// The app's window: its icon comes first (Linux: its desktop file, else its X11 icon;
+	/// Windows: the window's icon).
+	pub window: Option<WindowIcon>,
+}
+
+/// What finds a window's icon (see [`crate::focus::Window`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowIcon {
+	pub desktop: String,
+	pub class: String,
+	/// The window's process id, as the process sees it.
+	pub pid: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -456,6 +480,7 @@ mod tests {
 				names: vec![key.into()],
 				exe_path: None,
 				may_change: false,
+				window: None,
 			},
 			volume,
 			muted,
@@ -492,6 +517,17 @@ mod tests {
 		assert_eq!(Flow::of_key("input:m"), Some(Flow::Input));
 		assert!(!is_device_key("firefox"));
 		assert!(!is_default_device_key("input:m"));
+	}
+
+	#[test]
+	fn long_window_titles_give_way_to_the_app_name() {
+		assert_eq!(
+			window_name("Minecraft* Forge 1.20.1").as_deref(),
+			Some("Minecraft* Forge 1.20.1")
+		);
+		let page =
+			"Le duo qu’on n’a PAS VU VENIR - Anyme et Gilbert Montagné - YouTube — Zen Browser";
+		assert_eq!(window_name(page), None);
 	}
 
 	#[test]

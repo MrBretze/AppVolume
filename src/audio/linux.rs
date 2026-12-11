@@ -5,7 +5,7 @@
 
 use super::{
 	AppStream, AudioBackend, AudioError, AudioResult, DeviceKind, DeviceLevel, Flow, IconHint,
-	OutputDevice, SYSTEM_KEY, Volume, group_streams,
+	OutputDevice, SYSTEM_KEY, Volume, WindowIcon, group_streams,
 };
 
 use crate::names::{self, Mapped};
@@ -552,13 +552,35 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 		}
 		acc
 	});
-	let name = match mapped {
-		Some(Mapped::Name(name)) => name,
-		_ => app_name
-			.as_deref()
-			.map(clean_app_name)
-			.or_else(|| binary.as_deref().map(capitalize))
-			.unwrap_or_else(|| stream.name.to_string_lossy().into_owned()),
+	// The app's window: its title and icon name the app first (an `app-names.json` name,
+	// chosen by the user, still wins).
+	let window = (key != SYSTEM_KEY)
+		.then(|| {
+			let app_id = prop_raw(props, "pipewire.access.portal.app_id");
+			let names: Vec<String> = [binary.clone(), Some(key.clone())]
+				.into_iter()
+				.flatten()
+				.collect();
+			crate::focus::window_of(&crate::focus::WindowQuery {
+				app_id: app_id.as_deref(),
+				pids: &pids,
+				names: &names,
+			})
+		})
+		.flatten();
+	let name = match (mapped, &window) {
+		(Some(Mapped::Name(name)), _) => name,
+		(_, Some(name)) if let Some(name) = super::window_name(&name.title) => name,
+		_ => display_name(app_name.as_deref(), binary.as_deref(), || {
+			[
+				prop_raw(props, "pipewire.access.portal.app_id"),
+				prop(props, Prop::ApplicationId),
+			]
+			.into_iter()
+			.flatten()
+			.find_map(|id| crate::icons::desktop_name(&id))
+		})
+		.unwrap_or_else(|| stream.name.to_string_lossy().into_owned()),
 	};
 
 	if key == SYSTEM_KEY {
@@ -569,6 +591,7 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 				names: SYSTEM_ICON_NAMES.iter().map(|n| (*n).to_owned()).collect(),
 				exe_path: None,
 				may_change: false,
+				window: None,
 			},
 			volume: average_volume(stream),
 			muted: stream.muted,
@@ -600,7 +623,13 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 		icon: IconHint {
 			names,
 			exe_path: None,
-			may_change: false,
+			// The window comes and goes: reload the icon when it does.
+			may_change: crate::focus::available(),
+			window: window.map(|w| WindowIcon {
+				desktop: w.desktop,
+				class: w.class,
+				pid: w.pid,
+			}),
 		},
 		volume: average_volume(stream),
 		muted: stream.muted,
@@ -703,6 +732,48 @@ fn device_kind(
 	}
 }
 
+/// Names of the engines and runtimes apps play through, not of the apps: Musify reports
+/// "mpv" (libmpv), Minecraft "Java", games "OpenAL Soft" or "SDL Application".
+const GENERIC_NAMES: &[&str] = &[
+	"mpv",
+	"java",
+	"javaw",
+	"openal soft",
+	"sdl application",
+	"gstreamer",
+	"chromium",
+	"electron",
+	"node",
+	"mono",
+	"wine",
+	"wine64",
+	"wine-preloader",
+	"wine64-preloader",
+	"qtwebengineprocess",
+];
+
+fn is_generic_name(name: &str) -> bool {
+	let name = clean_app_name(name).to_lowercase();
+	GENERIC_NAMES.contains(&name.as_str()) || name.starts_with("python")
+}
+
+/// The name to show: the app's own name; when it only reports an engine's ("mpv",
+/// "Java"), the name its desktop file gives it (`desktop_name`: from the Flatpak app id,
+/// as the taskbar shows it), else its executable; the engine's name last.
+fn display_name(
+	app_name: Option<&str>,
+	binary: Option<&str>,
+	desktop_name: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+	app_name
+		.filter(|n| !is_generic_name(n))
+		.map(clean_app_name)
+		.or_else(desktop_name)
+		.or_else(|| binary.filter(|b| !is_generic_name(b)).map(capitalize))
+		.or_else(|| app_name.map(clean_app_name))
+		.or_else(|| binary.map(capitalize))
+}
+
 /// "ALSA plug-in [java]" (apps playing through the ALSA compatibility layer) → "java".
 fn clean_app_name(name: &str) -> String {
 	name.strip_prefix("ALSA plug-in [")
@@ -722,6 +793,35 @@ fn capitalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn engines_do_not_name_apps() {
+		let none = || None;
+		// Musify plays through libmpv: its desktop file names it.
+		assert_eq!(
+			display_name(Some("mpv"), Some("musify"), || Some("Musify".into())).as_deref(),
+			Some("Musify")
+		);
+		// No desktop file: the executable.
+		assert_eq!(
+			display_name(Some("mpv"), Some("musify"), none).as_deref(),
+			Some("Musify")
+		);
+		assert_eq!(
+			display_name(Some("ALSA plug-in [java]"), Some("java"), none).as_deref(),
+			Some("java")
+		);
+		// Nothing better than the engine.
+		assert_eq!(
+			display_name(Some("mpv"), Some("mpv"), none).as_deref(),
+			Some("mpv")
+		);
+		// An app's own name wins.
+		assert_eq!(
+			display_name(Some("Zen"), Some("zen"), || Some("Zen Browser".into())).as_deref(),
+			Some("Zen")
+		);
+	}
 
 	#[test]
 	fn generic_icon_names_come_last() {

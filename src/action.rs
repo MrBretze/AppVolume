@@ -33,6 +33,9 @@ pub struct Settings {
 	pub click: ClickAction,
 	/// How the icon changes when the dial switches apps.
 	pub app_switch_effect: crate::animation::AppSwitchEffect,
+	/// When the app stops playing (or the device is unplugged), switch to another one
+	/// that plays, as a "next app" click would. Not in Focused mode.
+	pub auto_switch: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

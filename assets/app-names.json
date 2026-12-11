@@ -63,6 +63,7 @@
 		"org.videolan.VLC": "VLC",
 		"steam": "Steam",
 		"steamwebhelper": "Steam",
+		"mcpelauncher-client": "Minecraft Bedrock Launcher",
 		"speech-dispatcher*": "Speech synthesis"
 	}
 }
