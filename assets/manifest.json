@@ -2,7 +2,7 @@
 	"Name": "App Volume",
 	"Description": "Per-application, focused-app and audio device volume (outputs and microphones) on Stream Deck+ dials.",
 	"Author": "MrBretzel",
-	"Version": "0.3.0",
+	"Version": "0.4.0",
 	"SDKVersion": 2,
 	"Icon": "icons/plugin",
 	"Category": "App Volume",
