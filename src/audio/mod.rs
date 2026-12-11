@@ -233,6 +233,7 @@ pub fn device_entries(flow: Flow, mut levels: Vec<DeviceLevel>) -> Vec<AppStream
 		output_id: Some(level.id.clone()),
 		reported: vec![level.name.clone()],
 		pids: Vec::new(),
+		app_id: None,
 	};
 	levels
 		.iter()
@@ -288,8 +289,10 @@ pub struct AppStream {
 	/// `app-names.json`. Only used for diagnostics (`--list`).
 	pub reported: Vec<String>,
 	/// Processes playing the app's streams, to match the focused window (see
-	/// [`crate::focus`]). Empty when unknown.
+	/// [`crate::focus`]). Empty when unknown. For a Flatpak app, ids inside its sandbox.
 	pub pids: Vec<u32>,
+	/// The Flatpak app it belongs to (Linux).
+	pub app_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -312,8 +315,16 @@ pub struct IconHint {
 pub struct WindowIcon {
 	pub desktop: String,
 	pub class: String,
-	/// The window's process id, as the process sees it.
-	pub pid: u32,
+	/// The window's process id, as the process sees it (its `_NET_WM_PID`), if known.
+	pub pid: Option<u32>,
+}
+
+/// What [`AudioBackend::mixer`] reads.
+pub struct Mixer {
+	/// Apps, then devices (`output:…`, `input:…` keys).
+	pub apps: Vec<AppStream>,
+	/// Outputs an app can be moved to.
+	pub outputs: Vec<OutputDevice>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -407,6 +418,40 @@ pub trait AudioBackend: Send + Sync + 'static {
 		Err(AudioError::Unsupported)
 	}
 
+	/// Everything the plugin shows, in one read: the apps, then the devices as
+	/// `output:…` and `input:…` entries (see [`device_entries`]), and the outputs output
+	/// mode lists.
+	fn mixer(&self) -> AudioResult<Mixer> {
+		let mut apps = self.apps()?;
+		let mut outputs = None;
+		for flow in [Flow::Output, Flow::Input] {
+			match self.device_levels(flow) {
+				Ok(levels) => {
+					if flow == Flow::Output {
+						// The same read gives the output list.
+						let mut list: Vec<OutputDevice> = levels
+							.iter()
+							.map(|l| OutputDevice {
+								id: l.id.clone(),
+								name: l.name.clone(),
+							})
+							.collect();
+						list.sort_by_key(|o| o.name.to_lowercase());
+						outputs = Some(list);
+					}
+					apps.extend(device_entries(flow, levels));
+				}
+				Err(AudioError::Unsupported) => {}
+				Err(error) => log::debug!("{flow:?} devices: {error}"),
+			}
+		}
+		let outputs = match outputs {
+			Some(outputs) => outputs,
+			None => self.outputs()?,
+		};
+		Ok(Mixer { apps, outputs })
+	}
+
 	/// Start watching the mixer and call `on_change` whenever something changes.
 	/// Backends without change notifications rely on the periodic refresh instead.
 	fn watch(&self, _on_change: Arc<dyn Fn() + Send + Sync>) {}
@@ -487,6 +532,7 @@ mod tests {
 			output_id: None,
 			reported: Vec::new(),
 			pids: Vec::new(),
+			app_id: None,
 		}
 	}
 

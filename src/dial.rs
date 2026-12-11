@@ -20,6 +20,8 @@ use serde_json::{Map, Value};
 
 /// Time between two frames of the "output changed" check animation.
 const CONFIRM_FRAME: Duration = animation::FRAME;
+/// Time a press must last before the hold ring shows, so that clicks do not flash it.
+const HOLD_HINT: Duration = Duration::from_millis(150);
 /// How long the "output changed" screen stays (animation, then the result held still).
 const CONFIRM_DURATION: Duration = Duration::from_millis(1400);
 
@@ -85,13 +87,15 @@ pub struct Dial {
 	/// Volume bar and mute dimming of the shown app.
 	pub(crate) bar: Option<Tween>,
 	pub(crate) mute: Option<Tween>,
+	/// Feedback effects on the screen (limit, mute, output browsing).
+	pub(crate) effects: animation::Effects,
 	/// A task is sending animation frames (see [`state::redraw`]).
 	pub(crate) animating: bool,
 	/// Number of the animation task that is current: a newer one replaces an older one.
 	pub(crate) animation_task: u64,
 	/// The animation task sleeps longer than a frame (waiting for a scrolling name).
 	pub(crate) animation_slow: bool,
-	/// The long name scrolling on the screen and since when (see [`animation::scroll`]).
+	/// The long name scrolling on the screen and since when (see [`crate::marquee`]).
 	name_scroll: Option<(String, Instant)>,
 	/// Image last sent for OpenDeck's window (`Some(None)`: the default one).
 	pub(crate) sent_image: Option<Option<state::ActionImage>>,
@@ -102,6 +106,7 @@ pub struct Dial {
 
 struct Press {
 	id: u64,
+	started: Instant,
 	/// The dial was turned while held: neither a click nor a long press.
 	rotated: bool,
 	long_fired: bool,
@@ -133,6 +138,7 @@ impl Dial {
 			transition: None,
 			bar: None,
 			mute: None,
+			effects: animation::Effects::default(),
 			animating: false,
 			animation_task: 0,
 			animation_slow: false,
@@ -284,44 +290,109 @@ impl Dial {
 		self.is_moving(now) || self.name_scroll.is_some()
 	}
 
-	/// A transition, a glide or the check animation runs: frames every [`animation::FRAME`].
+	/// A transition, a glide, an effect, the hold ring or the check animation runs: frames
+	/// every [`animation::FRAME`].
 	pub(crate) fn is_moving(&self, now: Instant) -> bool {
-		self.confirm.is_some()
+		self.effects.running(now)
+			|| self.hold_progress(now).is_some()
+			|| self.confirm.is_some()
 			|| self.transition.as_ref().is_some_and(|t| t.running(now))
 			|| self.bar.as_ref().is_some_and(|t| t.running(now))
 			|| self.mute.as_ref().is_some_and(|t| t.running(now))
 	}
 
+	/// How far the dial is held towards a long press, from 0 to 1: `None` before
+	/// [`HOLD_HINT`] (a click), once turned or once the long press happened.
+	fn hold_progress(&self, now: Instant) -> Option<f32> {
+		let press = self
+			.press
+			.as_ref()
+			.filter(|p| !p.rotated && !p.long_fired)?;
+		let held = now
+			.saturating_duration_since(press.started)
+			.checked_sub(HOLD_HINT)?;
+		let left = config::get().long_press().saturating_sub(HOLD_HINT);
+		Some((held.as_secs_f32() / left.as_secs_f32().max(0.01)).min(1.0))
+	}
+
+	/// Draw the feedback effects (see [`animation::Effects`]) and the hold ring on the
+	/// screen. Its `icon` stays plain: transitions and the image in OpenDeck's window use
+	/// it.
+	pub fn decorate(&self, screen: &mut Screen, now: Instant) {
+		let hold = self.hold_progress(now);
+		let transform = self.effects.icon_transform(now);
+		if (hold.is_some() || transform.is_some())
+			&& let Some(item) = screen.feedback.get_mut("app_icon")
+		{
+			let plain = item
+				.get("value")
+				.and_then(Value::as_str)
+				.unwrap_or(item.as_str().unwrap_or(""));
+			if let Some(icon) = crate::icons::from_data_url(plain) {
+				let (scale, shift) = transform.unwrap_or((1.0, 0.0));
+				let decorated = crate::icons::decorated_icon(&icon, scale, shift, hold);
+				match item.as_object_mut() {
+					Some(object) => {
+						object.insert("value".into(), Value::String(decorated));
+					}
+					None => *item = Value::String(decorated),
+				}
+			}
+		}
+		if let Some(opacity) = self.effects.browse_opacity(now) {
+			for key in ["output_line1", "output_line2"] {
+				if let Some(object) = screen.feedback.get_mut(key).and_then(Value::as_object_mut) {
+					object.insert("opacity".into(), serde_json::json!(opacity));
+				}
+			}
+		}
+	}
+
 	/// How long the animation task may wait before the next frame: one frame while things
-	/// move, else until a scrolling name takes its next step.
+	/// move, else until a scrolling name starts gliding again.
 	pub fn frame_delay(&self, now: Instant) -> Duration {
 		match &self.name_scroll {
 			Some((name, started)) if !self.is_moving(now) => {
-				let (_, next) = animation::scroll(name, now.saturating_duration_since(*started));
-				next.unwrap_or(animation::FRAME).max(animation::FRAME)
+				crate::marquee::still(name, now.saturating_duration_since(*started))
+					.max(animation::FRAME)
 			}
 			_ => animation::FRAME,
 		}
 	}
 
-	/// The part of `name` the screen shows at `now`: all of it, or a scrolling window of a
-	/// long one. Screens without a name call nothing, which ends the scrolling
-	/// (`state::screen_for` takes [`Dial::take_name_scroll`] first).
-	pub fn shown_name(
+	/// Put `name` on the screen's name line: as text when it fits (as `render` built it),
+	/// else as a smoothly scrolling pixmap (see [`crate::marquee`]), which keeps scrolling
+	/// from where it was if `previous` shows the same name. Screens without a name call
+	/// nothing, which ends the scrolling (`state::screen_for` takes
+	/// [`Dial::take_name_scroll`] first).
+	pub fn show_name(
 		&mut self,
+		screen: &mut Screen,
 		name: &str,
 		now: Instant,
 		previous: Option<(String, Instant)>,
-	) -> String {
+	) {
+		if !crate::marquee::scrolls(name) {
+			return;
+		}
 		let started = previous
 			.filter(|(shown, _)| shown == name)
 			.map_or(now, |(_, started)| started);
-		let (shown, next) = animation::scroll(name, now.saturating_duration_since(started));
-		self.name_scroll = next.map(|_| (name.to_owned(), started));
-		shown
+		let Some((line, _)) = crate::marquee::frame(name, now.saturating_duration_since(started))
+		else {
+			return;
+		};
+		self.name_scroll = Some((name.to_owned(), started));
+		screen
+			.feedback
+			.insert("app_name".into(), serde_json::json!({ "value": "" }));
+		screen.feedback.insert(
+			"app_name_scroll".into(),
+			serde_json::json!({ "value": crate::icons::to_data_url(&line), "enabled": true }),
+		);
 	}
 
-	/// The scrolling state, cleared until [`Dial::shown_name`] sets it again.
+	/// The scrolling state, cleared until [`Dial::show_name`] sets it again.
 	pub fn take_name_scroll(&mut self) -> Option<(String, Instant)> {
 		self.name_scroll.take()
 	}
@@ -441,7 +512,13 @@ pub async fn on_rotate(instance: &Instance, ticks: i16, pressed: bool) {
 					} else {
 						config.volume_step
 					} as i32;
-					let percent = (app.volume * 100.0).round() as i32 + i32::from(ticks) * step;
+					let current = (app.volume * 100.0).round() as i32;
+					let percent = current + i32::from(ticks) * step;
+					// Turning further than 0 % or the maximum: the icon shakes.
+					let max = PLUGIN.max_percent() as i32;
+					if (ticks < 0 && current <= 0) || (ticks > 0 && current >= max) {
+						dial.effects.bump(Instant::now());
+					}
 					log::debug!(
 						"Volume {}: {:.0}% -> {}% (step {step})",
 						app.key,
@@ -459,6 +536,7 @@ pub async fn on_rotate(instance: &Instance, ticks: i16, pressed: bool) {
 				if outputs_len > 0 {
 					let cursor = dial.output_cursor as i64 + i64::from(ticks);
 					dial.output_cursor = cursor.rem_euclid(outputs_len as i64) as usize;
+					dial.effects.browse(Instant::now());
 				}
 				log::debug!("Output cursor -> {}/{outputs_len}", dial.output_cursor + 1);
 				None
@@ -482,10 +560,13 @@ pub async fn on_down(instance: &Instance) {
 		dial.confirm = None;
 		dial.press = Some(Press {
 			id,
+			started: Instant::now(),
 			rotated: false,
 			long_fired: false,
 		});
 	}
+	// Starts the frames that draw the hold ring.
+	state::redraw(instance).await;
 
 	// Fire the long press while the dial is still held, so the user sees the mode change.
 	let instance_id = instance.instance_id.clone();
@@ -567,8 +648,16 @@ async fn toggle_mute(instance: &Instance) {
 	let apps = PLUGIN.apps();
 	let target = PLUGIN
 		.dials
-		.get(&instance.instance_id)
-		.and_then(|dial| dial.selected_app(&apps).map(|a| (a.key.clone(), !a.muted)));
+		.get_mut(&instance.instance_id)
+		.and_then(|mut dial| {
+			let target = dial
+				.selected_app(&apps)
+				.map(|a| (a.key.clone(), !a.muted))?;
+			dial.effects.pulse(Instant::now());
+			Some(target)
+		});
+	// The pulse starts now, before the mixer reports the change.
+	state::redraw(instance).await;
 	let Some((key, muted)) = target else {
 		log::debug!("Mute: no app playing for this dial");
 		let _ = instance.show_alert().await;
@@ -826,6 +915,7 @@ mod tests {
 			output_id: None,
 			reported: Vec::new(),
 			pids: Vec::new(),
+			app_id: None,
 		}
 	}
 

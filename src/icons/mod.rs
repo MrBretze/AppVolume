@@ -181,7 +181,8 @@ fn find_icon(hint: &IconHint) -> Option<String> {
 	let img = hint
 		.window
 		.as_ref()
-		.and_then(|w| windows::window_icon(w.pid))
+		.and_then(|w| w.pid)
+		.and_then(windows::window_icon)
 		.or_else(|| windows::extract_exe_icon(hint.exe_path.as_ref()?))?;
 	Some(to_data_url(&fit(img, ICON_SIZE)))
 }
@@ -292,29 +293,50 @@ pub struct RingLevel {
 /// The plugin's logo with the app inside: the ring shows the volume, one full turn for
 /// 100 %; above that, the extra goes round again in red. The app icon takes the place of
 /// the speaker. Without a level, the ring is empty.
-pub fn action_image(icon: &RgbaImage, level: Option<&RingLevel>) -> String {
-	const CENTER: f32 = 36.0;
-	const RADIUS: f32 = 26.0;
-	// A ring segment from `start` to `end`, as shares of the whole ring from the top.
-	let segment = |start: f32, end: f32, color: &str| -> String {
+/// A ring segment from `start` to `end` (shares of the whole ring, clockwise from the top),
+/// as an SVG element.
+struct Ring {
+	center: f32,
+	radius: f32,
+	width: f32,
+}
+
+impl Ring {
+	fn arc(&self, start: f32, end: f32, color: &str) -> String {
+		let Ring {
+			center,
+			radius,
+			width,
+		} = *self;
 		if end - start <= 0.0 {
 			return String::new();
 		}
 		if end - start >= 0.999 {
 			return format!(
-				r#"<circle cx="{CENTER}" cy="{CENTER}" r="{RADIUS}" fill="none" stroke="{color}" stroke-width="6"/>"#
+				r#"<circle cx="{center}" cy="{center}" r="{radius}" fill="none" stroke="{color}" stroke-width="{width}"/>"#
 			);
 		}
 		let point = |share: f32| {
 			let angle = share * std::f32::consts::TAU;
-			(CENTER + RADIUS * angle.sin(), CENTER - RADIUS * angle.cos())
+			(center + radius * angle.sin(), center - radius * angle.cos())
 		};
 		let ((x1, y1), (x2, y2)) = (point(start), point(end));
 		let large = u8::from(end - start > 0.5);
 		format!(
-			r#"<path d="M{x1:.2} {y1:.2}A{RADIUS} {RADIUS} 0 {large} 1 {x2:.2} {y2:.2}" fill="none" stroke="{color}" stroke-width="6" stroke-linecap="round"/>"#
+			r#"<path d="M{x1:.2} {y1:.2}A{radius} {radius} 0 {large} 1 {x2:.2} {y2:.2}" fill="none" stroke="{color}" stroke-width="{width}" stroke-linecap="round"/>"#
 		)
+	}
+}
+
+pub fn action_image(icon: &RgbaImage, level: Option<&RingLevel>) -> String {
+	const CENTER: f32 = 36.0;
+	const RADIUS: f32 = 26.0;
+	let ring = Ring {
+		center: CENTER,
+		radius: RADIUS,
+		width: 6.0,
 	};
+	let segment = |start, end, color| ring.arc(start, end, color);
 	let mut arcs = String::new();
 	if let Some(level) = level {
 		// The mixer goes up to 150 %: the red turn never closes.
@@ -344,6 +366,39 @@ pub fn action_image(icon: &RgbaImage, level: Option<&RingLevel>) -> String {
 	}
 	let offset = i64::from((ACTION_IMAGE_SIZE - ACTION_ICON_SIZE) / 2);
 	imageops::overlay(&mut canvas, &icon, offset, offset);
+	to_data_url(&canvas)
+}
+
+/// Size the icon shrinks to while the dial is held, to make room for the hold ring.
+const HOLD_ICON_SCALE: f32 = 0.78;
+
+/// The icon pixmap with the dial's feedback effects: scaled by `scale` and shifted
+/// sideways by `shift` pixels (see [`crate::animation::Effects`]), and while the dial is
+/// held, smaller inside a ring that fills up to the long press (`hold`, 0 to 1).
+pub fn decorated_icon(icon: &RgbaImage, scale: f32, shift: f32, hold: Option<f32>) -> String {
+	// The icon makes room for the ring in the first quarter of the hold.
+	let hold_scale = hold.map_or(1.0, |p| 1.0 - (1.0 - HOLD_ICON_SCALE) * (p * 4.0).min(1.0));
+	let size = ((ICON_SIZE as f32 * scale * hold_scale).round() as u32).clamp(1, ICON_SIZE * 2);
+	let scaled = imageops::resize(icon, size, size, imageops::FilterType::Triangle);
+	let mut canvas = RgbaImage::new(ICON_SIZE, ICON_SIZE);
+	let offset = (i64::from(ICON_SIZE) - i64::from(size)) / 2;
+	imageops::overlay(&mut canvas, &scaled, offset + shift.round() as i64, offset);
+	if let Some(progress) = hold {
+		let half = ICON_SIZE as f32 / 2.0;
+		let ring = Ring {
+			center: half,
+			radius: half - 2.0,
+			width: 3.0,
+		};
+		let svg = format!(
+			r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {ICON_SIZE} {ICON_SIZE}" width="{ICON_SIZE}" height="{ICON_SIZE}">{}{}</svg>"##,
+			ring.arc(0.0, 1.0, "#3c4043"),
+			ring.arc(0.0, progress.clamp(0.0, 1.0), "#e8eaed"),
+		);
+		if let Some(ring) = rasterize_svg(svg.as_bytes(), ICON_SIZE) {
+			imageops::overlay(&mut canvas, &ring, 0, 0);
+		}
+	}
 	to_data_url(&canvas)
 }
 

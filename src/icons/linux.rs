@@ -36,39 +36,45 @@ struct DesktopIcons {
 	names: HashMap<String, String>,
 }
 
+/// The icon an X11 window draws itself (`_NET_WM_ICON`, the largest size up to 256 px):
+/// the window of class `class` and, if known, of process `pid` (as the app sees itself).
+/// The X server is asked directly when the plugin can reach it; inside the Flatpak in a
+/// Wayland session (an XWayland app such as Minecraft) it cannot, so `xprop` runs on the
+/// host instead, when the host has it.
+pub fn x11_window_icon(pid: Option<u32>, class: &str) -> Option<RgbaImage> {
+	if class.is_empty() {
+		return None;
+	}
+	if let Some(x11) = crate::x11::X11::connect() {
+		return x11.icon(x11.find(pid, class)?);
+	}
+	xprop_icon(pid?, class)
+}
+
 /// Prints the `_NET_WM_ICON` of the X11 window whose `_NET_WM_PID` is `$1` and whose
-/// `WM_CLASS` contains `$2` (windows of XWayland apps, such as Minecraft). The pid and class
-/// come in as arguments, never as part of the script.
-const X11_ICON_SCRIPT: &str = r#"
+/// `WM_CLASS` contains `$2`. The pid and class come in as arguments, never as part of the
+/// script.
+const XPROP_ICON_SCRIPT: &str = r#"
 command -v xprop >/dev/null || exit 1
 for w in $(xprop -root _NET_CLIENT_LIST | sed -n 's/.*# //p' | tr ',' ' '); do
 	info=$(xprop -id "$w" _NET_WM_PID WM_CLASS 2>/dev/null) || continue
-	printf '%s
-' "$info" | grep -qxF "_NET_WM_PID(CARDINAL) = $1" || continue
+	printf '%s\n' "$info" | grep -qxF "_NET_WM_PID(CARDINAL) = $1" || continue
 	case "$info" in
-		*""$2""*) xprop -id "$w" -notype 32c _NET_WM_ICON; exit 0 ;;
+		*"\"$2\""*) xprop -id "$w" -notype 32c _NET_WM_ICON; exit 0 ;;
 	esac
 done
 exit 1
 "#;
 /// Largest `xprop` output read: icons up to 256 px in every size, as decimal text.
-const MAX_X11_ICON_TEXT: u64 = 4 * 1024 * 1024;
+const MAX_XPROP_ICON_TEXT: u64 = 4 * 1024 * 1024;
 
-/// The icon an X11 window draws itself (`_NET_WM_ICON`), its largest size up to 256 px.
-pub fn x11_window_icon(pid: u32, class: &str) -> Option<RgbaImage> {
-	if class.is_empty() {
-		return None;
-	}
+fn xprop_icon(pid: u32, class: &str) -> Option<RgbaImage> {
 	let pid = pid.to_string();
 	let out = crate::host::output(
-		&["sh", "-c", X11_ICON_SCRIPT, "sh", &pid, class],
-		MAX_X11_ICON_TEXT,
+		&["sh", "-c", XPROP_ICON_SCRIPT, "sh", &pid, class],
+		MAX_XPROP_ICON_TEXT,
 	)?;
-	parse_net_wm_icon(&String::from_utf8_lossy(&out))
-}
-
-/// `_NET_WM_ICON = w, h, ARGB…, w, h, ARGB…` → the largest icon up to 256 px.
-fn parse_net_wm_icon(text: &str) -> Option<RgbaImage> {
+	let text = String::from_utf8_lossy(&out);
 	let (_, values) = text.split_once('=')?;
 	let values: Vec<u32> = values
 		.split(|c: char| c == ',' || c.is_whitespace())
@@ -76,30 +82,7 @@ fn parse_net_wm_icon(text: &str) -> Option<RgbaImage> {
 		.map(str::parse)
 		.collect::<Result<_, _>>()
 		.ok()?;
-	let mut icons = Vec::new();
-	let mut rest = &values[..];
-	while let [w, h, tail @ ..] = rest {
-		let (w, h) = (*w, *h);
-		let len = (w as usize).checked_mul(h as usize)?;
-		if w == 0 || h == 0 || w > 1024 || h > 1024 || tail.len() < len {
-			break;
-		}
-		icons.push((w, h, &tail[..len]));
-		rest = &tail[len..];
-	}
-	let (w, h, pixels) = icons
-		.iter()
-		.filter(|(w, _, _)| *w <= 256)
-		.max_by_key(|(w, _, _)| *w)
-		.or_else(|| icons.iter().min_by_key(|(w, _, _)| *w))?;
-	let rgba = pixels
-		.iter()
-		.flat_map(|argb| {
-			let [a, r, g, b] = argb.to_be_bytes();
-			[r, g, b, a]
-		})
-		.collect();
-	RgbaImage::from_raw(*w, *h, rgba)
+	crate::x11::largest_icon(&values)
 }
 
 /// The name an app's desktop file gives it (as the taskbar shows it), from its desktop file
@@ -344,46 +327,45 @@ fn load_themes() -> Vec<Theme> {
 }
 
 /// Name of the icon theme the desktop uses.
+/// Prints the icon theme the desktop uses (`$1`: `$XDG_CURRENT_DESKTOP`): its own setting
+/// first, then GNOME's and GTK's, which most desktops keep in step. Missing tools and
+/// files are skipped.
+const THEME_SCRIPT: &str = r#"
+desktop=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+conf="${XDG_CONFIG_HOME:-$HOME/.config}"
+gs() { command -v gsettings >/dev/null && gsettings get "$1" icon-theme 2>/dev/null | tr -d "'"; }
+t=
+case ":$desktop:" in
+	*:kde:*) t=$(sed -n '/^\[Icons\]/,/^\[/s/^Theme=//p' "$conf/kdeglobals" 2>/dev/null | head -n 1) ;;
+	*:x-cinnamon:*|*:cinnamon:*) t=$(gs org.cinnamon.desktop.interface) ;;
+	*:mate:*) t=$(gs org.mate.interface) ;;
+	*:xfce:*) t=$(xfconf-query -c xsettings -p /Net/IconThemeName 2>/dev/null) ;;
+	*:lxqt:*) t=$(sed -n 's/^icon_theme=//p' "$conf/lxqt/lxqt.conf" 2>/dev/null | head -n 1) ;;
+	*:cosmic:*) t=$(tr -d '"' 2>/dev/null < "$conf/cosmic/com.system76.CosmicTk/v1/icon_theme") ;;
+esac
+[ -n "$t" ] || t=$(gs org.gnome.desktop.interface)
+[ -n "$t" ] || t=$(sed -n 's/^gtk-icon-theme-name *= *//p' "$conf/gtk-4.0/settings.ini" "$conf/gtk-3.0/settings.ini" 2>/dev/null | head -n 1)
+printf '%s\n' "$t"
+"#;
+
+/// The icon theme of the desktop (read on the host, so also inside the Flatpak sandbox),
+/// else the default of KDE or of the others.
 fn current_theme_name() -> String {
-	let config = std::env::var_os("XDG_CONFIG_HOME")
-		.map(PathBuf::from)
-		.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-	let desktop = std::env::var("XDG_CURRENT_DESKTOP")
-		.unwrap_or_default()
-		.to_uppercase();
-	let is_kde = desktop.split(':').any(|d| d == "KDE");
-	let read = |file: &str, section: &str, key: &str| -> Option<String> {
-		let contents = std::fs::read_to_string(config.as_ref()?.join(file)).ok()?;
-		parse_ini(&contents)
-			.get(section)?
-			.get(key)
-			.map(|v| v.trim().to_owned())
-			.filter(|v| !v.is_empty())
-	};
-	let from_kde = || {
-		is_kde
-			.then(|| read("kdeglobals", "Icons", "Theme"))
-			.flatten()
-	};
-	// KDE and other desktops write their theme here for GTK apps; the OpenDeck Flatpak
-	// can read these two files.
-	let from_gtk = || {
-		read("gtk-4.0/settings.ini", "Settings", "gtk-icon-theme-name")
-			.or_else(|| read("gtk-3.0/settings.ini", "Settings", "gtk-icon-theme-name"))
-	};
-	let from_gsettings = || {
-		let output = std::process::Command::new("gsettings")
-			.args(["get", "org.gnome.desktop.interface", "icon-theme"])
-			.output()
-			.ok()?;
-		let name = String::from_utf8(output.stdout).ok()?;
-		let name = name.trim().trim_matches('\'');
-		(output.status.success() && !name.is_empty()).then(|| name.to_owned())
-	};
-	from_kde()
-		.or_else(from_gtk)
-		.or_else(from_gsettings)
+	let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+	let is_kde = desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE"));
+	crate::host::output(&["sh", "-c", THEME_SCRIPT, "sh", &desktop], 4096)
+		.map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+		.filter(|name| is_theme_name(name))
 		.unwrap_or_else(|| if is_kde { "breeze" } else { "Adwaita" }.to_owned())
+}
+
+/// A theme name can be used in a path: no separator, no `..`.
+fn is_theme_name(name: &str) -> bool {
+	!name.is_empty()
+		&& !name.starts_with('.')
+		&& name
+			.chars()
+			.all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+'))
 }
 
 /// Sections of an INI-style file (`index.theme`, `kdeglobals`, `settings.ini`).
@@ -584,19 +566,6 @@ mod tests {
 			.as_deref(),
 			Some("com.discordapp.Discord")
 		);
-	}
-
-	#[test]
-	fn reads_x11_window_icons() {
-		// A 1×1 red and a 2×1 blue-green icon: the larger wins.
-		let text = "_NET_WM_ICON = 1, 1, 4294901760, 2, 1, 4278190335, 4278255360\n";
-		let icon = parse_net_wm_icon(text).unwrap();
-		assert_eq!(icon.dimensions(), (2, 1));
-		assert_eq!(icon.get_pixel(0, 0).0, [0, 0, 255, 255]);
-		assert_eq!(icon.get_pixel(1, 0).0, [0, 255, 0, 255]);
-		assert!(parse_net_wm_icon("_NET_WM_ICON:  not found.").is_none());
-		// Truncated data is not read past.
-		assert!(parse_net_wm_icon("_NET_WM_ICON = 4, 4, 1, 2").is_none());
 	}
 
 	#[test]

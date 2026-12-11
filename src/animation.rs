@@ -39,44 +39,6 @@ pub struct IconChange {
 	pub effect: AppSwitchEffect,
 }
 
-/// Names longer than this scroll on the LCD's name line (which shows about 16 characters
-/// before cutting them with an ellipsis).
-const SCROLL_ABOVE: usize = 16;
-/// Characters shown at once while a name scrolls (a bit less than the line holds, since the
-/// font is proportional).
-const SCROLL_WINDOW: usize = 15;
-/// A scrolling name rests this long at its start and at its end.
-const SCROLL_PAUSE: Duration = Duration::from_millis(2000);
-/// Time between two steps of one character.
-const SCROLL_STEP: Duration = Duration::from_millis(250);
-
-/// The part of `name` to show `elapsed` after it appeared, and how long until it changes
-/// (`None`: it never does, the name fits). A long name rests at its start, scrolls one
-/// character at a time to its end, rests, and starts over.
-pub fn scroll(name: &str, elapsed: Duration) -> (String, Option<Duration>) {
-	let chars: Vec<char> = name.chars().collect();
-	if chars.len() <= SCROLL_ABOVE {
-		return (name.to_owned(), None);
-	}
-	let steps = (chars.len() - SCROLL_WINDOW) as u32;
-	let cycle = SCROLL_PAUSE * 2 + SCROLL_STEP * steps;
-	let at = Duration::from_nanos((elapsed.as_nanos() % cycle.as_nanos()) as u64);
-	let (offset, left) = if at < SCROLL_PAUSE {
-		(0, SCROLL_PAUSE - at)
-	} else if at < SCROLL_PAUSE + SCROLL_STEP * steps {
-		let moving = at - SCROLL_PAUSE;
-		let step = (moving.as_nanos() / SCROLL_STEP.as_nanos()) as u32 + 1;
-		// The last step leads to the end pause.
-		(step.min(steps), SCROLL_STEP * step - moving)
-	} else {
-		(steps, cycle - at)
-	};
-	let shown = chars[offset as usize..offset as usize + SCROLL_WINDOW]
-		.iter()
-		.collect();
-	(shown, Some(left))
-}
-
 /// Length of every transition and glide.
 pub const DURATION: Duration = Duration::from_millis(200);
 
@@ -141,6 +103,93 @@ pub fn glide(tween: &mut Option<Tween>, target: f32, now: Instant) -> f32 {
 			});
 			target
 		}
+	}
+}
+
+/// Length of the shake when the volume hits a limit.
+const BUMP: Duration = Duration::from_millis(320);
+/// How far the icon moves sideways in that shake, in pixels.
+const BUMP_TRAVEL: f32 = 5.0;
+/// Length of the icon's pulse when the app is muted or unmuted.
+const PULSE: Duration = Duration::from_millis(320);
+/// Smallest size of the icon in that pulse, as a share of its size.
+const PULSE_MIN: f32 = 0.82;
+/// Length of the fade-in of the next device's name in output mode.
+const BROWSE: Duration = Duration::from_millis(160);
+
+/// Short feedback effects on a dial's screen, besides transitions and glides: the icon
+/// shakes when the volume hits a limit, pulses on mute, and the device name fades in as
+/// output mode moves to the next one.
+#[derive(Default)]
+pub struct Effects {
+	bump: Option<Instant>,
+	pulse: Option<Instant>,
+	browse: Option<Instant>,
+}
+
+impl Effects {
+	/// The dial was turned past 0 % or the maximum.
+	pub fn bump(&mut self, now: Instant) {
+		self.bump = Some(now);
+	}
+
+	/// The app was muted or unmuted.
+	pub fn pulse(&mut self, now: Instant) {
+		self.pulse = Some(now);
+	}
+
+	/// Output mode moved to another device.
+	pub fn browse(&mut self, now: Instant) {
+		self.browse = Some(now);
+	}
+
+	pub fn running(&self, now: Instant) -> bool {
+		[
+			(self.bump, BUMP),
+			(self.pulse, PULSE),
+			(self.browse, BROWSE),
+		]
+		.iter()
+		.any(|(started, length)| started.is_some_and(|s| progress(s, now, *length) < 1.0))
+	}
+
+	/// How the icon is drawn at `now`: its scale and its sideways shift in pixels. `None`:
+	/// as it is.
+	pub fn icon_transform(&self, now: Instant) -> Option<(f32, f32)> {
+		let running = |started: Option<Instant>, length| {
+			started
+				.map(|s| progress(s, now, length))
+				.filter(|t| *t < 1.0)
+		};
+		let shake = running(self.bump, BUMP).map(shake_offset);
+		let scale = running(self.pulse, PULSE).map(pulse_scale);
+		(shake.is_some() || scale.is_some()).then(|| (scale.unwrap_or(1.0), shake.unwrap_or(0.0)))
+	}
+
+	/// Opacity of the device name in output mode at `now`, while it fades in.
+	pub fn browse_opacity(&self, now: Instant) -> Option<f32> {
+		let t = progress(self.browse?, now, BROWSE);
+		(t < 1.0).then(|| 0.2 + 0.8 * ease_out(t))
+	}
+}
+
+/// Sideways shift of a shake at `t` (0 to 1): three swings that die out.
+fn shake_offset(t: f32) -> f32 {
+	BUMP_TRAVEL * (t * 3.0 * std::f32::consts::PI).sin() * (1.0 - t)
+}
+
+/// Scale of a pulse at `t` (0 to 1): the icon shrinks quickly, then springs back with a
+/// small overshoot.
+fn pulse_scale(t: f32) -> f32 {
+	const SHRINK: f32 = 0.3;
+	if t < SHRINK {
+		1.0 - (1.0 - PULSE_MIN) * ease_out(t / SHRINK)
+	} else {
+		// Ease-out-back, as the zoom effect.
+		const C1: f32 = 1.70158;
+		let q = (t - SHRINK) / (1.0 - SHRINK) - 1.0;
+		let back = 1.0 + (C1 + 1.0) * q * q * q + C1 * q * q;
+		PULSE_MIN + (1.0 - PULSE_MIN) * back
 	}
 }
 
@@ -373,25 +422,21 @@ mod tests {
 	}
 
 	#[test]
-	fn long_names_scroll() {
-		assert_eq!(
-			scroll("Discord", Duration::from_secs(9)),
-			("Discord".into(), None)
-		);
-		let name = "Minecraft* Forge 1.20.1"; // 23 characters: 8 steps.
-		let at = |ms| scroll(name, Duration::from_millis(ms)).0;
-		assert_eq!(at(0), "Minecraft* Forg");
-		assert_eq!(at(1999), "Minecraft* Forg");
-		assert_eq!(at(2000), "inecraft* Forge");
-		assert_eq!(at(2000 + 7 * 250), "t* Forge 1.20.1");
-		// The end rests, then the name starts over.
-		assert_eq!(at(2000 + 8 * 250 + 1000), "t* Forge 1.20.1");
-		assert_eq!(at(2000 * 2 + 8 * 250), "Minecraft* Forg");
-		// The next change is announced, so the frames can wait for it.
-		assert_eq!(
-			scroll(name, Duration::from_millis(500)).1,
-			Some(Duration::from_millis(1500))
-		);
+	fn effects_start_and_settle() {
+		let now = Instant::now();
+		let mut effects = Effects::default();
+		assert!(!effects.running(now) && effects.icon_transform(now).is_none());
+		effects.bump(now);
+		effects.pulse(now);
+		let (scale, shift) = effects.icon_transform(now + PULSE / 4).unwrap();
+		assert!(scale < 1.0 && shift != 0.0);
+		// Both end where they started: full size, centred.
+		assert!((pulse_scale(1.0) - 1.0).abs() < 1e-4);
+		assert!(shake_offset(1.0).abs() < 1e-4);
+		assert!(!effects.running(now + PULSE.max(BUMP)));
+		effects.browse(now);
+		assert!(effects.browse_opacity(now).unwrap() < 0.5);
+		assert!(effects.browse_opacity(now + BROWSE).is_none());
 	}
 
 	#[test]

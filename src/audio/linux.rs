@@ -535,11 +535,14 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 		.and_then(|pid| pid.parse().ok())
 		.into_iter()
 		.collect();
+	// The Flatpak app id: names the app's own .desktop file and icon, as the taskbar uses
+	// them, and tells apart process ids that are inside its sandbox.
+	let app_id = prop_raw(props, "pipewire.access.portal.app_id");
 	let binary = prop(props, Prop::ApplicationProcessBinary);
 	let app_name = prop(props, Prop::ApplicationName);
 	let (key, mapped) = identify(props, &stream.name);
 	let reported: Vec<String> = [
-		prop_raw(props, "pipewire.access.portal.app_id"),
+		app_id.clone(),
 		binary.clone(),
 		app_name.clone(),
 		Some(stream.name.to_string_lossy().into_owned()),
@@ -552,36 +555,6 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 		}
 		acc
 	});
-	// The app's window: its title and icon name the app first (an `app-names.json` name,
-	// chosen by the user, still wins).
-	let window = (key != SYSTEM_KEY)
-		.then(|| {
-			let app_id = prop_raw(props, "pipewire.access.portal.app_id");
-			let names: Vec<String> = [binary.clone(), Some(key.clone())]
-				.into_iter()
-				.flatten()
-				.collect();
-			crate::focus::window_of(&crate::focus::WindowQuery {
-				app_id: app_id.as_deref(),
-				pids: &pids,
-				names: &names,
-			})
-		})
-		.flatten();
-	let name = match (mapped, &window) {
-		(Some(Mapped::Name(name)), _) => name,
-		(_, Some(name)) if let Some(name) = super::window_name(&name.title) => name,
-		_ => display_name(app_name.as_deref(), binary.as_deref(), || {
-			[
-				prop_raw(props, "pipewire.access.portal.app_id"),
-				prop(props, Prop::ApplicationId),
-			]
-			.into_iter()
-			.flatten()
-			.find_map(|id| crate::icons::desktop_name(&id))
-		})
-		.unwrap_or_else(|| stream.name.to_string_lossy().into_owned()),
-	};
 
 	if key == SYSTEM_KEY {
 		return AppStream {
@@ -598,16 +571,35 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 			output_id,
 			reported,
 			pids,
+			app_id,
 		};
 	}
+
+	// The app's window: its title and icon name the app first (an `app-names.json` name,
+	// chosen by the user, still wins).
+	let window = crate::focus::window_of(&crate::focus::WindowQuery {
+		app_id: app_id.as_deref(),
+		pids: &pids,
+		names: &reported,
+	});
+	let name = match (mapped, &window) {
+		(Some(Mapped::Name(name)), _) => name,
+		(_, Some(window)) if let Some(name) = super::window_name(&window.title) => name,
+		_ => display_name(app_name.as_deref(), binary.as_deref(), || {
+			[app_id.clone(), prop(props, Prop::ApplicationId)]
+				.into_iter()
+				.flatten()
+				.find_map(|id| crate::icons::desktop_name(&id))
+		})
+		.unwrap_or_else(|| stream.name.to_string_lossy().into_owned()),
+	};
 
 	let icon_name = prop(props, Prop::ApplicationIconName);
 	let generic_icon = icon_name.as_deref().is_some_and(is_generic_icon);
 	let names = icon_candidates(
 		[
-			// The Flatpak app id names the app's own .desktop file and icon, as the
-			// taskbar uses them: it wins over the icon name the app reports.
-			prop_raw(props, "pipewire.access.portal.app_id"),
+			// The app's own desktop file and icon win over the icon name it reports.
+			app_id.clone(),
 			prop(props, Prop::ApplicationId),
 			icon_name.clone().filter(|_| !generic_icon),
 			binary.clone(),
@@ -628,7 +620,7 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 			window: window.map(|w| WindowIcon {
 				desktop: w.desktop,
 				class: w.class,
-				pid: w.pid,
+				pid: w.process.map(|p| p.pid),
 			}),
 		},
 		volume: average_volume(stream),
@@ -636,6 +628,7 @@ fn to_app_stream(stream: &SinkInputInfo, output_id: Option<String>) -> AppStream
 		output_id,
 		reported,
 		pids,
+		app_id,
 	}
 }
 

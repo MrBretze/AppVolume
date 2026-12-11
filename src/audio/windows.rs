@@ -38,6 +38,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::core::{GUID, HRESULT, HSTRING, IInspectable, IUnknown, Interface, PCWSTR, PWSTR};
 
+#[path = "windows_notify.rs"]
+mod notify;
+
 pub struct WasapiBackend;
 
 impl WasapiBackend {
@@ -87,6 +90,8 @@ impl Session {
 
 impl AudioBackend for WasapiBackend {
 	fn apps(&self) -> AudioResult<Vec<AppStream>> {
+		// Read once for every session.
+		let windows = crate::focus::windows::WindowList::current();
 		let streams = sessions()?
 			.into_iter()
 			.map(|s| {
@@ -98,7 +103,7 @@ impl AudioBackend for WasapiBackend {
 				// `app-names.json` name, chosen by the user, still wins).
 				let window = (!s.system)
 					.then(|| {
-						crate::focus::window_of(&crate::focus::WindowQuery {
+						windows.window_of(&crate::focus::WindowQuery {
 							app_id: None,
 							pids: &[s.pid],
 							names: &[s.key()],
@@ -132,7 +137,7 @@ impl AudioBackend for WasapiBackend {
 						window: window.map(|w| WindowIcon {
 							desktop: String::new(),
 							class: String::new(),
-							pid: w.pid,
+							pid: w.process.map(|p| p.pid),
 						}),
 					},
 					volume,
@@ -140,6 +145,7 @@ impl AudioBackend for WasapiBackend {
 					output_id: Some(s.device_id.clone()),
 					reported: s.reported(),
 					pids: vec![s.pid],
+					app_id: None,
 				}
 			})
 			.collect();
@@ -214,6 +220,10 @@ impl AudioBackend for WasapiBackend {
 
 	fn max_volume(&self) -> Volume {
 		1.0
+	}
+
+	fn watch(&self, on_change: std::sync::Arc<dyn Fn() + Send + Sync>) {
+		notify::start(on_change);
 	}
 
 	fn device_levels(&self, flow: Flow) -> AudioResult<Vec<DeviceLevel>> {

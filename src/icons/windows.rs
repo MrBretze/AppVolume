@@ -43,7 +43,8 @@ pub fn window_icon(pid: u32) -> Option<RgbaImage> {
 		pids: &[pid],
 		names: &[],
 	};
-	let window = crate::focus::windows::find_window(&query)?;
+	let windows = crate::focus::windows::WindowList::current();
+	let window = windows.find(&query)?;
 	let mut result = 0usize;
 	// SAFETY: queries on a live window handle; the icons belong to the window or its class
 	// and are not destroyed here. A hung window is given up after 100 ms.

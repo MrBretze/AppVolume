@@ -51,8 +51,13 @@ it plays again ("Unplugged" for a device).
 
 Changes are animated: the bar glides to the new volume, screens fade into each other, and
 switching apps plays the dial's effect (zoom, crossfade, slide left or slide up). A name
-longer than the screen (16 characters) scrolls: it rests 2 s, moves one character every
-250 ms to its end, rests, and starts over.
+longer than the screen scrolls smoothly: it rests 2 s, glides left as a copy of it comes in
+behind, and rests again once the copy has taken its place. The icon also answers the dial:
+
+- holding the dial fills a ring around the icon until output mode opens;
+- turning past 0 % or the maximum shakes it;
+- muting or unmuting makes it pulse;
+- in output mode, each device's name fades in as the dial turns.
 
 **Which app a dial controls** (the dial's *Controls* setting)
 
@@ -60,8 +65,7 @@ longer than the screen (16 characters) scrolls: it rests 2 s, moves one characte
   each click. With no app chosen, dials pick different apps by position.
 - **Focused application**: the app in the foreground. While the foreground app plays no
   sound (a file manager, OpenDeck itself…), the dial keeps the last one that did. A click
-  mutes it. Windows, and Linux with KDE Plasma (see [Focused application on
-  Linux](#focused-application-on-linux)).
+  mutes it. Windows, and Linux on most desktops (see [Linux desktops](#linux-desktops)).
 - **Application list**: tick several apps; a click goes to the next ticked app that is
   playing. The icon shows every ticked app, side by side for two, then in a grid of ever
   smaller squares (up to 4 × 4); the app the dial is on is bright, the others dimmed.
@@ -109,11 +113,12 @@ Click a dial in OpenDeck to open its settings.
 ## Application names
 
 An app with a window is shown with the **window's title and icon** ("Minecraft* Forge
-1.20.1" with the modpack's icon), on Windows and on Linux with KDE Plasma. A title longer
-than 32 characters (twice what the screen shows, such as a web page in a browser) gives way
-to the app's own name; the window's icon stays. The plugin ties the audio to the window by process, even across Flatpak
-sandboxes (Minecraft started from the Prism Launcher Flatpak), else by app (Flatpak app id,
-executable). A name set in `app-names.json` still wins.
+1.20.1" with the modpack's icon), on Windows and on the Linux desktops where windows are
+tracked (see [Linux desktops](#linux-desktops)). A title longer than 32 characters (twice
+what the screen shows, such as a web page in a browser) gives way to the app's own name;
+the window's icon stays. The plugin ties the audio to the window by process, even across
+Flatpak sandboxes (Minecraft started from the Prism Launcher Flatpak), else by app
+(Flatpak app id, executable). A name set in `app-names.json` still wins.
 
 Without a window, some apps report the name of the engine they play through rather than
 their own: Musify says "mpv" (libmpv), Minecraft says "Java". On Linux the plugin then shows
@@ -158,8 +163,8 @@ The **Audio device** mode works on every platform, for outputs and microphones: 
 and sources (up to 150 %), Windows endpoints (the default device is set with
 `IPolicyConfig`, the undocumented interface EarTrumpet and SoundSwitch use) and Core Audio
 devices on macOS. On macOS the device modes are the only ones, since per-application volume
-would need Core Audio process taps (macOS 14.2+) or a virtual audio driver. A device without a volume control (HDMI, AirPlay…) can still be made
-the default output.
+would need Core Audio process taps (macOS 14.2+) or a virtual audio driver. A device
+without a volume control (HDMI, AirPlay…) can still be made the default output.
 
 App icons come from the desktop's icon theme on Linux and from each executable on Windows.
 Devices show their kind: from the port type, bus and name on Linux, the form factor on
@@ -175,30 +180,40 @@ The OpenDeck Flatpak has no access to the audio server by default, so the dial s
 flatpak override --user --socket=pulseaudio me.amankhanna.opendeck
 ```
 
-Icons follow the desktop's icon theme (KDE's, or the GTK `gtk-icon-theme-name` setting),
-then the themes it inherits from, then hicolor, as the taskbar does. The theme is read when
-the plugin starts: restart OpenDeck after changing it.
+Icons follow the desktop's icon theme, then the themes it inherits from, then hicolor, as
+the taskbar does. The theme is the desktop's own setting (KDE, Cinnamon, MATE, XFCE, LXQt,
+COSMIC), else GNOME's, else GTK's `gtk-icon-theme-name`; it is read on the host, so also
+from inside the Flatpak, when the plugin starts: restart OpenDeck after changing it.
 
 The icons of apps installed with Flatpak (Discord, Spotify from Flathub…) are outside the
 OpenDeck sandbox. The plugin reads them on the host with `flatpak-spawn --host`, which the
 OpenDeck Flatpak allows, so no extra permission is needed (see [Privacy and
 security](#privacy-and-security)).
 
-## Focused application on Linux
+## Linux desktops
 
-Wayland gives no application the window in the foreground, so the Focused mode works on
-**KDE Plasma** only (5 or 6, Wayland or X11). The plugin loads a small KWin script,
-`kwin-focus.js` (written next to the plugin binary), which sends the active window's
-process id, window class and desktop file name over the session D-Bus at each window
-change, and the open windows with their title (for app names and icons, see [Application
-names](#application-names)); the plugin reads those messages with `busctl monitor`. Inside the OpenDeck
-Flatpak, `busctl` runs on the host through `flatpak-spawn --host`, which the OpenDeck
-Flatpak allows: no extra permission is needed. On other desktops the setting says that
-the focused application cannot be detected.
+Volume, devices and every mode but Focused work on any Linux distribution with PipeWire or
+PulseAudio, whatever the desktop: the plugin is a static binary and needs no library. Which
+window is in the foreground, and which window an app's audio comes from (for Focused mode
+and for [window titles and icons](#application-names)), depends on the desktop:
 
-The window is matched to the app playing audio by process id or by name (Flatpak app id,
-window class, executable). To see what the plugin sees, run the binary with `--focus`: for
-20 s it prints each focused window and the app it matches.
+| Desktop | Windows tracked | How |
+| --- | --- | --- |
+| KDE Plasma 5 and 6 (Wayland, X11) | ✅ | A small KWin script reports the windows over D-Bus |
+| Sway, Hyprland | ✅ | `swaymsg` / `hyprctl`, read every second |
+| X11 sessions: XFCE, MATE, Cinnamon, LXQt, Budgie, i3… | ✅ | The window manager's hints, straight from the X server |
+| GNOME and other Wayland desktops | ❌ | Wayland gives no app the other apps' windows; the Focused setting says it is unavailable |
+
+On KDE the plugin loads `kwin-focus.js` (written next to its binary) into KWin; it sends
+each window's process id, title, class and desktop file over the session D-Bus, and the
+plugin reads those messages with `busctl` (systemd) or, without systemd, `dbus-send` and
+`dbus-monitor`, which come with D-Bus. Inside the OpenDeck Flatpak these tools run on the
+host through `flatpak-spawn --host`, which the OpenDeck Flatpak allows: no extra permission
+is needed. A window's Flatpak app is read from its process (`/proc`), with or without
+systemd.
+
+To see what the plugin sees, run the binary with `--focus`: for 20 s it prints each focused
+window and the app it matches.
 
 ## Building
 
@@ -243,25 +258,30 @@ settings to log every dial event; they include application names, so share them 
 
 ## Privacy and security
 
-- The plugin talks only to OpenDeck (local WebSocket), to the audio server and, for Focused
-  mode on KDE Plasma, to KWin. It makes no network request.
+- The plugin talks only to OpenDeck (local WebSocket), to the audio server and, to track
+  windows (see [Linux desktops](#linux-desktops)), to KWin, the X server, Sway or Hyprland.
+  It makes no network request.
 - It reads the desktop's icon theme, `.desktop` files and icon files to show app icons.
   Icon files larger than 4 MiB or images larger than 4096 px are ignored.
-- Inside the OpenDeck Flatpak, it runs two kinds of commands on the host with
-  `flatpak-spawn --host`: one fixed script that lists the `.desktop` files and hicolor icons
-  of Flatpak apps (`/var/lib/flatpak/exports` and `~/.local/share/flatpak/exports`), and
-  `cat` on icon files from that list only.
+- Inside the OpenDeck Flatpak, the commands below run on the host with `flatpak-spawn
+  --host`. For icons: one fixed script that lists the `.desktop` files and hicolor icons of
+  Flatpak apps (`/var/lib/flatpak/exports` and `~/.local/share/flatpak/exports`), and `cat`
+  on icon files from that list only.
 - On macOS it only uses Core Audio: it reads no file and runs no command.
 - It writes one file, `kwin-focus.js` next to its binary (Linux, KDE Plasma only).
-- Focused mode on KDE Plasma: it loads the KWin script `appvolume-focus` (see [Focused
-  application on Linux](#focused-application-on-linux)) and runs `busctl` on the host, to
-  call KWin's scripting interface and watch for the script's messages. Only messages sent
-  by KWin are used. Another program of the same user could see those messages (which
-  window is active, window titles), as it could ask KWin itself. To tie a window to its
-  app's audio it reads `/proc/<pid>/status` and `/proc/<pid>/cgroup` of the window's process
-  (on the host through `flatpak-spawn --host cat` inside the Flatpak), and for an X11 window
-  without a desktop file it reads the window's icon with `xprop` (a fixed script, the window
-  class and process id passed as arguments).
+- To track windows on Linux: on KDE it loads the KWin script `appvolume-focus` and runs
+  `busctl` (or `dbus-send` and `dbus-monitor`) on the host to load it and watch for its
+  messages; only messages sent by KWin are used. Another program of the same user could see
+  those messages (which window is active, window titles), as it could ask KWin itself. On
+  Sway and Hyprland it runs `swaymsg -t get_tree` / `hyprctl -j clients`. In an X11 session
+  it reads the window manager's hints from the X server. To tie a window to its app's audio
+  it reads `/proc/<pid>/status`, `/proc/<pid>/cgroup` and `/proc/<pid>/root/.flatpak-info`
+  of the window's process. For an XWayland window without a desktop file, inside the
+  Flatpak, it reads the window's icon with `xprop` on the host when there is one.
+- It reads the icon theme setting on the host with a fixed script (`kdeglobals`,
+  `gsettings`, `xfconf-query`, LXQt's and COSMIC's settings, GTK's `settings.ini`).
+- Every host command is a fixed program or script; window classes, process ids and the
+  desktop name are passed to scripts as arguments, never as part of them.
 - On Windows, it reads which window is in the foreground, the titles of the apps' windows
   and their icons.
 - On Windows, output routing and setting the default device call undocumented Windows APIs
@@ -269,4 +289,5 @@ settings to log every dial event; they include application names, so share them 
 
 ## License
 
-[CeCILL 2.1](LICENSE).
+[CeCILL 2.1](LICENSE). The plugin embeds the Noto Sans font (`fonts/NotoSans.ttf`, the one
+OpenDeck draws text with), under the [SIL Open Font License 1.1](fonts/OFL.txt).

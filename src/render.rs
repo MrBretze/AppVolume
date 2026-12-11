@@ -94,6 +94,8 @@ pub fn volume_screen(icon: &str, name: &str, line: VolumeLine<'_>, max_percent: 
 		json!({ "value": icon, "opacity": icon_opacity }),
 	);
 	feedback.insert("app_name".into(), json!({ "value": name }));
+	// A long name scrolls in this pixmap instead (see `Dial::show_name`).
+	feedback.insert("app_name_scroll".into(), json!({ "enabled": false }));
 	feedback.insert(
 		"volume_text".into(),
 		json!({ "value": text, "color": text_color }),

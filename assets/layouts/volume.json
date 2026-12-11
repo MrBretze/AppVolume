@@ -11,6 +11,7 @@
 			"alignment": "left",
 			"text-overflow": "ellipsis"
 		},
+		{ "key": "app_name_scroll", "type": "pixmap", "rect": [72, 10, 122, 22], "enabled": false },
 		{
 			"key": "volume_text",
 			"type": "text",

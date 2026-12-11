@@ -8,15 +8,20 @@ mod focus;
 mod host;
 mod i18n;
 mod icons;
+mod marquee;
 mod names;
 mod render;
 mod state;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::time::{Duration, Instant};
 
 use openaction::*;
 
-/// Fallback refresh period, for changes the backend does not report (and for Windows).
+/// Fallback refresh period, for changes the backend does not report (every backend reports
+/// its own changes as they happen: PulseAudio events, Windows audio notifications, Core
+/// Audio listeners).
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// Resend every dial's whole screen this often, in case the host lost it without an event
 /// (device reconnections and wake-ups are handled as they happen).
@@ -93,8 +98,8 @@ fn print_focus() {
 		let apps = backend.apps().unwrap_or_default();
 		let app = apps.iter().find(|a| focus::matches(a, &focused));
 		println!(
-			"Focused: pid {:?}, names {:?} -> {}",
-			focused.pid,
+			"Focused: process {:?}, names {:?} -> {}",
+			focused.process,
 			focused.names,
 			app.map_or("no app playing audio".to_owned(), |a| a.key.clone())
 		);

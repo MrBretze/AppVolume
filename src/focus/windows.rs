@@ -1,35 +1,102 @@
-//! Focused window on Windows: the foreground window, polled.
+//! Windows on Windows: the foreground window, reported by the system as it changes
+//! (`SetWinEventHook`), and the apps' top-level windows ([`WindowList`]).
 
-use super::{Focused, Window, WindowQuery, set, set_available};
+use super::{Focused, Process, Window, WindowQuery, set, set_available};
 use crate::audio::windows::{app_key, process_path};
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
-	EnumChildWindows, EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowTextW,
-	GetWindowThreadProcessId, IsWindowVisible,
+	CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
+	EnumChildWindows, EnumWindows, GW_OWNER, GetForegroundWindow, GetMessageW, GetWindow,
+	GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MSG, OBJID_WINDOW, TranslateMessage,
+	WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 use windows::core::BOOL;
 
-/// How often the foreground window is checked. A check is two cheap system calls.
-const POLL: Duration = Duration::from_millis(300);
+type Callback = Arc<dyn Fn() + Send + Sync>;
 
-pub fn start(on_change: Arc<dyn Fn() + Send + Sync>) {
+/// What the event hooks call: they are plain functions, so it is kept here.
+static ON_CHANGE: OnceLock<Callback> = OnceLock::new();
+/// When a title change last caused a refresh: titles that change all the time (a clock, a
+/// progress) cause one at most every [`TITLE_THROTTLE`].
+static LAST_TITLE_REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
+const TITLE_THROTTLE: Duration = Duration::from_millis(500);
+
+pub fn start(on_change: Callback) {
+	if ON_CHANGE.set(on_change).is_err() {
+		return;
+	}
 	let spawned = std::thread::Builder::new()
 		.name("focus".into())
-		.spawn(move || {
-			set_available(true);
-			loop {
-				if let Some(focused) = foreground() {
-					set(focused, on_change.as_ref());
-				}
-				std::thread::sleep(POLL);
-			}
-		});
+		.spawn(watch_events);
 	if let Err(error) = spawned {
 		log::error!("Could not start the focus thread: {error}");
+	}
+}
+
+/// Hook the foreground and title changes, then run the message loop that delivers them.
+fn watch_events() {
+	let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+	let hook = |event: u32| {
+		// SAFETY: an out-of-context hook with a plain function; it lives as long as this
+		// thread, which runs the message loop below forever.
+		unsafe { SetWinEventHook(event, event, None, Some(on_event), 0, 0, flags) }
+	};
+	let hooks = [hook(EVENT_SYSTEM_FOREGROUND), hook(EVENT_OBJECT_NAMECHANGE)];
+	if hooks.iter().any(|hook| hook.is_invalid()) {
+		log::warn!("Could not watch the foreground window");
+		return;
+	}
+	set_available(true);
+	report_foreground();
+	let mut message = MSG::default();
+	// SAFETY: the standard message loop of this thread.
+	unsafe {
+		while GetMessageW(&mut message, None, 0, 0).as_bool() {
+			let _ = TranslateMessage(&message);
+			DispatchMessageW(&message);
+		}
+	}
+}
+
+/// WinEvent callback, run by the message loop of the focus thread.
+unsafe extern "system" fn on_event(
+	_hook: HWINEVENTHOOK,
+	event: u32,
+	window: HWND,
+	object: i32,
+	child: i32,
+	_thread: u32,
+	_time: u32,
+) {
+	if event == EVENT_SYSTEM_FOREGROUND {
+		report_foreground();
+		return;
+	}
+	// A window's own title, not a control's text.
+	if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || window.is_invalid() {
+		return;
+	}
+	{
+		let mut last = LAST_TITLE_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+		if last.is_some_and(|at| at.elapsed() < TITLE_THROTTLE) {
+			return;
+		}
+		*last = Some(Instant::now());
+	}
+	if let Some(on_change) = ON_CHANGE.get() {
+		on_change();
+	}
+}
+
+fn report_foreground() {
+	if let (Some(focused), Some(on_change)) = (foreground(), ON_CHANGE.get()) {
+		set(focused, on_change.as_ref());
 	}
 }
 
@@ -40,22 +107,75 @@ pub struct AppWindow {
 	pub title: String,
 }
 
-/// Visible, unowned top-level windows with a title, front to back.
-fn app_windows() -> Vec<AppWindow> {
-	let mut windows: Vec<AppWindow> = Vec::new();
-	// SAFETY: the callback only runs during the call, while `windows` is alive.
-	unsafe {
-		let _ = EnumWindows(
-			Some(collect_window),
-			LPARAM(&mut windows as *mut Vec<AppWindow> as isize),
-		);
+/// The apps' top-level windows, read once (front to back), to match many audio sessions
+/// against them.
+pub struct WindowList {
+	windows: Vec<AppWindow>,
+	/// App key (see [`app_key`]) of each window's process, read when first needed.
+	keys: Mutex<HashMap<u32, String>>,
+}
+
+impl WindowList {
+	/// Visible, unowned top-level windows with a title.
+	pub fn current() -> Self {
+		let mut windows: Vec<AppWindow> = Vec::new();
+		// SAFETY: the callback only runs during the call, while `windows` is alive.
+		unsafe {
+			let _ = EnumWindows(
+				Some(collect_window),
+				LPARAM(&mut windows as *mut Vec<AppWindow> as isize),
+			);
+		}
+		Self {
+			windows,
+			keys: Mutex::new(HashMap::new()),
+		}
 	}
-	windows
+
+	fn key(&self, pid: u32) -> String {
+		self.keys
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.entry(pid)
+			.or_insert_with(|| app_key(process_path(pid).as_deref(), pid))
+			.clone()
+	}
+
+	/// The window an app's audio comes from: one of its processes' windows, else the
+	/// front-most one of its executable (a browser plays audio from a helper process).
+	pub fn find(&self, query: &WindowQuery) -> Option<&AppWindow> {
+		self.windows
+			.iter()
+			.find(|w| query.pids.contains(&w.pid))
+			.or_else(|| {
+				self.windows.iter().find(|w| {
+					let key = self.key(w.pid);
+					query
+						.names
+						.iter()
+						.any(|name| name.eq_ignore_ascii_case(&key))
+				})
+			})
+	}
+
+	/// [`WindowList::find`] as a [`Window`].
+	pub fn window_of(&self, query: &WindowQuery) -> Option<Window> {
+		let window = self.find(query)?;
+		Some(Window {
+			title: window.title.clone(),
+			desktop: String::new(),
+			class: String::new(),
+			process: Some(Process {
+				app_id: None,
+				pid: window.pid,
+			}),
+		})
+	}
 }
 
 /// `EnumWindows` callback: keeps the windows an app shows on the taskbar.
 unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-	// SAFETY: `lparam` is the `Vec` passed by `app_windows`, alive during the call.
+	// SAFETY: `lparam` is the `Vec` passed by `WindowList::current`, alive during the call.
 	let windows = unsafe { &mut *(lparam.0 as *mut Vec<AppWindow>) };
 	// SAFETY: plain queries on a window handle given by the system.
 	unsafe {
@@ -74,35 +194,6 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 		}
 	}
 	BOOL(1)
-}
-
-/// The window an app's audio comes from: one of its processes' windows, else one whose
-/// executable is the app's (a browser plays audio from a helper process). Front-most first.
-pub fn find_window(query: &WindowQuery) -> Option<AppWindow> {
-	let mut windows = app_windows();
-	if let Some(i) = windows.iter().position(|w| query.pids.contains(&w.pid)) {
-		return Some(windows.swap_remove(i));
-	}
-	let i = windows.iter().position(|w| {
-		let key = app_key(process_path(w.pid).as_deref(), w.pid);
-		query
-			.names
-			.iter()
-			.any(|name| name.eq_ignore_ascii_case(&key))
-	})?;
-	Some(windows.swap_remove(i))
-}
-
-/// See [`super::window_of`].
-pub fn window_of(query: &WindowQuery) -> Option<Window> {
-	let window = find_window(query)?;
-	Some(Window {
-		title: window.title,
-		desktop: String::new(),
-		class: String::new(),
-		app_id: None,
-		pid: window.pid,
-	})
 }
 
 fn window_pid(window: HWND) -> u32 {
@@ -142,8 +233,7 @@ fn foreground() -> Option<Focused> {
 		}
 	}
 	(pid != 0).then(|| Focused {
-		pid: Some(pid),
-		app_id: None,
+		process: Some(Process { app_id: None, pid }),
 		names: vec![app_key(exe.as_deref(), pid)],
 	})
 }

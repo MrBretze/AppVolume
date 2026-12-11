@@ -18,10 +18,22 @@ pub fn sandboxed() -> bool {
 
 /// A command for the host: `args[0]` is the program.
 pub fn command(args: &[&str]) -> Command {
+	command_with_env(args, &[])
+}
+
+/// A command for the host that gets the plugin's value of the environment variables
+/// `vars` (the host's session may not have them, such as a compositor's socket).
+pub fn command_with_env(args: &[&str], vars: &[&str]) -> Command {
 	let mut command = if sandboxed() {
 		let mut command = Command::new("flatpak-spawn");
 		// --watch-bus: the host process ends with flatpak-spawn.
-		command.args(["--host", "--watch-bus"]).args(args);
+		command.args(["--host", "--watch-bus"]);
+		for var in vars {
+			if let Ok(value) = std::env::var(var) {
+				command.arg(format!("--env={var}={value}"));
+			}
+		}
+		command.args(args);
 		command
 	} else {
 		let mut command = Command::new(args[0]);
@@ -46,7 +58,12 @@ pub fn command(args: &[&str]) -> Command {
 /// Run a host command and return its output if it succeeds within [`TIMEOUT`] and prints
 /// at most `max_bytes`.
 pub fn output(args: &[&str], max_bytes: u64) -> Option<Vec<u8>> {
-	let mut child = command(args)
+	output_with_env(args, &[], max_bytes)
+}
+
+/// [`output`] with the plugin's value of `vars` (see [`command_with_env`]).
+pub fn output_with_env(args: &[&str], vars: &[&str], max_bytes: u64) -> Option<Vec<u8>> {
+	let mut child = command_with_env(args, vars)
 		.stdout(Stdio::piped())
 		.spawn()
 		.map_err(|error| log::warn!("{}: {error}", args[0]))

@@ -3,7 +3,7 @@
 
 use crate::animation;
 use crate::audio::{
-	self, AppStream, AudioBackend, AudioError, Flow, IconHint, OutputDevice, Volume,
+	self, AppStream, AudioBackend, AudioError, AudioResult, Flow, IconHint, OutputDevice, Volume,
 };
 use crate::dial::{Dial, Mode};
 use crate::i18n::t;
@@ -248,64 +248,66 @@ impl Routes {
 /// changed).
 pub async fn refresh() {
 	let backend = PLUGIN.backend.clone();
-	let known_icons: HashSet<String> = PLUGIN.icons.iter().map(|e| e.key().clone()).collect();
-	let known_hints: HashMap<String, IconHint> = PLUGIN
-		.icon_hints
-		.iter()
-		.map(|e| (e.key().clone(), e.value().clone()))
-		.collect();
+	let loaded = LoadedIcons::current();
 	let result = tokio::task::spawn_blocking(move || {
 		crate::names::reload_if_changed();
-		// Devices share the app list, as `output:…` and `input:…` entries (Device mode).
-		// The output list of output mode comes from the same read.
-		let mut outputs = None;
-		let apps = backend.apps().map(|mut apps| {
-			for flow in [Flow::Output, Flow::Input] {
-				match backend.device_levels(flow) {
-					Ok(levels) => {
-						if flow == Flow::Output {
-							let mut list: Vec<OutputDevice> = levels
-								.iter()
-								.map(|l| OutputDevice {
-									id: l.id.clone(),
-									name: l.name.clone(),
-								})
-								.collect();
-							list.sort_by_key(|o| o.name.to_lowercase());
-							outputs = Some(list);
-						}
-						apps.extend(audio::device_entries(flow, levels));
-					}
-					Err(AudioError::Unsupported) => {}
-					Err(error) => log::debug!("{flow:?} devices: {error}"),
-				}
-			}
-			apps
-		});
-		let outputs = outputs.map_or_else(|| backend.outputs(), Ok);
-		let new_icons: HashMap<String, (IconHint, String)> = match &apps {
-			Ok(apps) => apps
-				.iter()
-				.filter(|a| {
-					!known_icons.contains(&a.key)
-						|| (a.icon.may_change && known_hints.get(&a.key) != Some(&a.icon))
-				})
-				.map(|a| (a.key.clone(), (a.icon.clone(), icons::app_icon(&a.icon))))
-				.collect(),
+		let mixer = backend.mixer();
+		let new_icons = match &mixer {
+			Ok(mixer) => loaded.load_missing(&mixer.apps),
 			Err(_) => HashMap::new(),
 		};
-		(apps, outputs, new_icons)
+		(mixer, new_icons)
 	})
 	.await;
-
-	let Ok((apps, outputs, new_icons)) = result else {
+	let Ok((mixer, new_icons)) = result else {
 		log::error!("Mixer refresh task panicked");
 		return;
 	};
-	let mut replaced = false;
-	if !new_icons.is_empty() {
-		PLUGIN.grids.clear();
+	store_icons(new_icons);
+	update_snapshot(mixer);
+	PLUGIN
+		.pending_volumes
+		.retain(|_, (_, at)| at.elapsed() < PENDING_VOLUME_HOLD);
+}
+
+/// The icons already in the cache, to load only new ones (blocking work).
+struct LoadedIcons {
+	keys: HashSet<String>,
+	/// Hints of the icons that may change (see [`IconHint::may_change`]).
+	hints: HashMap<String, IconHint>,
+}
+
+impl LoadedIcons {
+	fn current() -> Self {
+		Self {
+			keys: PLUGIN.icons.iter().map(|e| e.key().clone()).collect(),
+			hints: PLUGIN
+				.icon_hints
+				.iter()
+				.map(|e| (e.key().clone(), e.value().clone()))
+				.collect(),
+		}
 	}
+
+	/// Load the icons of new apps, and of apps whose changing icon changed.
+	fn load_missing(&self, apps: &[AppStream]) -> HashMap<String, (IconHint, String)> {
+		apps.iter()
+			.filter(|a| {
+				!self.keys.contains(&a.key)
+					|| (a.icon.may_change && self.hints.get(&a.key) != Some(&a.icon))
+			})
+			.map(|a| (a.key.clone(), (a.icon.clone(), icons::app_icon(&a.icon))))
+			.collect()
+	}
+}
+
+/// Put newly loaded icons in the cache.
+fn store_icons(new_icons: HashMap<String, (IconHint, String)>) {
+	if new_icons.is_empty() {
+		return;
+	}
+	PLUGIN.grids.clear();
+	let mut replaced = false;
 	for (key, (hint, icon)) in new_icons {
 		if hint.may_change {
 			PLUGIN.icon_hints.insert(key.clone(), hint);
@@ -322,10 +324,13 @@ pub async fn refresh() {
 			dial.sent_image = None;
 		}
 	}
+}
 
+/// Keep the mixer's state, or why it cannot be read.
+fn update_snapshot(mixer: AudioResult<audio::Mixer>) {
 	let mut snapshot = PLUGIN.snapshot.write().unwrap_or_else(|e| e.into_inner());
-	match (apps, outputs) {
-		(Ok(apps), Ok(outputs)) => {
+	match mixer {
+		Ok(audio::Mixer { apps, outputs }) => {
 			if snapshot.status != Status::Ok {
 				log::info!("Connected to the mixer");
 			}
@@ -340,26 +345,14 @@ pub async fn refresh() {
 					outputs.len()
 				);
 			}
-			// The focused app is kept while the focus is on an app that plays nothing.
-			if let Some(focused) = crate::focus::current()
-				&& let Some(app) = apps.iter().find(|a| crate::focus::matches(a, &focused))
-			{
-				let mut current = PLUGIN
-					.focused_app
-					.write()
-					.unwrap_or_else(|e| e.into_inner());
-				if current.as_ref().map(|(key, _)| key) != Some(&app.key) {
-					log::debug!("Focused app: {}", app.key);
-					*current = Some((app.key.clone(), app.name.clone()));
-				}
-			}
+			follow_focus(&apps);
 			*snapshot = Snapshot {
 				apps,
 				outputs,
 				status: Status::Ok,
 			};
 		}
-		(Err(error), _) | (_, Err(error)) => {
+		Err(error) => {
 			let status = match error {
 				AudioError::Unsupported => Status::Unsupported,
 				_ => Status::Unavailable,
@@ -373,10 +366,25 @@ pub async fn refresh() {
 			};
 		}
 	}
-	drop(snapshot);
-	PLUGIN
-		.pending_volumes
-		.retain(|_, (_, at)| at.elapsed() < PENDING_VOLUME_HOLD);
+}
+
+/// Remember the focused app if it plays audio; it is kept while the focus is on an app
+/// that plays nothing (Focused mode).
+fn follow_focus(apps: &[AppStream]) {
+	let Some(focused) = crate::focus::current() else {
+		return;
+	};
+	let Some(app) = apps.iter().find(|a| crate::focus::matches(a, &focused)) else {
+		return;
+	};
+	let mut current = PLUGIN
+		.focused_app
+		.write()
+		.unwrap_or_else(|e| e.into_inner());
+	if current.as_ref().map(|(key, _)| key) != Some(&app.key) {
+		log::debug!("Focused app: {}", app.key);
+		*current = Some((app.key.clone(), app.name.clone()));
+	}
 }
 
 /// Bring a dial's LCD up to date, sending only what changed since last time. Starts a
@@ -429,7 +437,8 @@ async fn send_frame(instance: &Instance, task: Option<u64>) -> Option<u64> {
 			return None;
 		}
 		dial.expire_confirmation();
-		let target = screen_for(&mut dial, &apps, &routes, status, now);
+		let mut target = screen_for(&mut dial, &apps, &routes, status, now);
+		dial.decorate(&mut target, now);
 		let new_image =
 			action_image(&target, &apps).filter(|image| dial.sent_image.as_ref() != Some(image));
 		if let Some(image) = &new_image {
@@ -631,31 +640,36 @@ fn screen_for(
 		(_, Some(app)) => {
 			let bar = animation::glide(&mut dial.bar, app.volume, now);
 			let mute = animation::glide(&mut dial.mute, if app.muted { 1.0 } else { 0.0 }, now);
-			let name = dial.shown_name(audio::display_name(&app.key, &app.name), now, scroll);
-			render::volume_screen(
+			let name = audio::display_name(&app.key, &app.name);
+			let mut screen = render::volume_screen(
 				&icon_of(&app.key),
-				&name,
+				name,
 				VolumeLine::Level {
 					volume: app.volume,
 					bar,
 					mute,
 				},
 				max_percent,
-			)
-			.with_scene(format!("{VOLUME_SCENE}{}", app.key))
+			);
+			dial.show_name(&mut screen, name, now, scroll);
+			screen.with_scene(format!("{VOLUME_SCENE}{}", app.key))
 		}
 		(_, None) => match dial.remembered_app(apps) {
-			Some((key, name)) => render::volume_screen(
-				&icon_of(&key),
-				&dial.shown_name(audio::display_name(&key, &name), now, scroll),
-				VolumeLine::Message(t(if audio::is_device_key(&key) {
-					"unplugged"
-				} else {
-					"not_playing"
-				})),
-				max_percent,
-			)
-			.with_scene(format!("{VOLUME_SCENE}{key}")),
+			Some((key, name)) => {
+				let name = audio::display_name(&key, &name);
+				let mut screen = render::volume_screen(
+					&icon_of(&key),
+					name,
+					VolumeLine::Message(t(if audio::is_device_key(&key) {
+						"unplugged"
+					} else {
+						"not_playing"
+					})),
+					max_percent,
+				);
+				dial.show_name(&mut screen, name, now, scroll);
+				screen.with_scene(format!("{VOLUME_SCENE}{key}"))
+			}
 			None => render::volume_screen(
 				fallback,
 				t("no_audio"),
