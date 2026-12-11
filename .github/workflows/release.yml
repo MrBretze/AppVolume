@@ -1,16 +1,15 @@
-# Builds the plugin for every platform and packages it.
+# Builds the plugin for every platform and packages it. Pushes to main do not run it.
 #
-# - On every push / pull request: tests and builds (the zip is kept as a workflow artifact).
-# - On a "v*" tag (e.g. v0.1.0): same, then the zip is attached to the GitHub release for
-#   that tag (create the release before the workflow finishes). The tag must match
-#   "Version" in assets/manifest.json.
+# - On a "v*" tag (e.g. v0.1.0): tests and builds, then the zip is attached to the GitHub
+#   release for that tag (create the release before the workflow finishes). The tag must
+#   match "Version" in assets/manifest.json.
+# - By hand (Actions → Build → Run workflow): tests and builds; the zip is kept as a
+#   workflow artifact.
 name: Build
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 # Read-only by default; only the packaging job may write (to attach the zip to a release).
