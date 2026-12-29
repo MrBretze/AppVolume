@@ -51,8 +51,9 @@ it plays again ("Unplugged" for a device).
 
 Changes are animated: the bar glides to the new volume, screens fade into each other, and
 switching apps plays the dial's effect (zoom, crossfade, slide left or slide up). A name
-longer than the screen scrolls smoothly: it rests 2 s, glides left as a copy of it comes in
-behind, and rests again once the copy has taken its place. The icon also answers the dial:
+longer than the screen scrolls smoothly, soon after it appears or you use the dial, then
+again after each 8 s rest (moving screens cost OpenDeck CPU). The icon also answers the
+dial:
 
 - holding the dial fills a ring around the icon until output mode opens;
 - turning past 0 % or the maximum shakes it;
@@ -78,6 +79,10 @@ behind, and rests again once the copy has taken its place. The icon also answers
 - **Device list**: tick several devices (outputs, microphones, default ones included); a
   click goes to the next ticked device that is connected, and the icon shows them all in a
   grid like the application list. Holding the dial on a default device changes it.
+
+For one application and the focused one, the **Allowed applications** drop-down of each dial lists the apps
+with a checkbox: untick one and this dial never goes to it, whether by position, click, focus
+or *Switch when silent*. Every app is ticked at first, new ones included.
 
 In OpenDeck's window, each dial shows the plugin's ring around the icon of its app; the ring
 fills with the app's volume (one turn is 100 %, the extra goes round again in red).

@@ -27,7 +27,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// (device reconnections and wake-ups are handled as they happen).
 const FULL_REDRAW_INTERVAL: Duration = Duration::from_secs(30);
 /// Wait this long after a change event so bursts of events cause one refresh.
-const EVENT_DEBOUNCE: Duration = Duration::from_millis(50);
+const EVENT_DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// `appvolume --list`: print what the plugin sees, to check audio and icon access by hand.
 fn print_diagnostics() {
@@ -114,11 +114,12 @@ fn print_focus() {
 /// moments the host may have lost what the dials show.
 struct GlobalHandler;
 
-/// Re-read the mixer and send every dial's whole screen again.
-async fn resync() {
-	state::refresh().await;
+/// Send every dial's whole screen again, and re-read the mixer (in the refresh loop: host
+/// events are handled one at a time and must not wait for the audio server).
+fn resync() {
 	state::forget_all_sent();
-	state::redraw_all().await;
+	state::request_redraw();
+	state::PLUGIN.changed.notify_one();
 }
 
 #[async_trait]
@@ -134,7 +135,7 @@ impl global_events::GlobalEventHandler for GlobalHandler {
 		config::set(&event.payload.settings);
 		// Language or maximum volume may have changed: send every screen again.
 		state::forget_all_sent();
-		state::redraw_all().await;
+		state::request_redraw();
 		Ok(())
 	}
 
@@ -143,7 +144,7 @@ impl global_events::GlobalEventHandler for GlobalHandler {
 		_event: global_events::DeviceDidConnectEvent,
 	) -> OpenActionResult<()> {
 		log::info!("Device connected: sending every screen again");
-		resync().await;
+		resync();
 		Ok(())
 	}
 
@@ -153,7 +154,7 @@ impl global_events::GlobalEventHandler for GlobalHandler {
 	) -> OpenActionResult<()> {
 		// The audio server may have restarted while the computer slept.
 		log::info!("System woke up: sending every screen again");
-		resync().await;
+		resync();
 		Ok(())
 	}
 }
@@ -202,6 +203,7 @@ async fn main() -> OpenActionResult<()> {
 	let changed = plugin.changed.clone();
 	focus::start(std::sync::Arc::new(move || changed.notify_one()));
 
+	tokio::spawn(state::render_dials());
 	tokio::spawn(async {
 		let mut last_full_redraw = Instant::now();
 		loop {
@@ -212,7 +214,7 @@ async fn main() -> OpenActionResult<()> {
 				state::forget_all_sent();
 				last_full_redraw = Instant::now();
 			}
-			state::redraw_all().await;
+			state::request_redraw();
 			action::update_inspectors().await;
 
 			tokio::select! {

@@ -43,6 +43,13 @@
 	.apps .group { padding: 4px 8px 2px; color: var(--muted); font-size: 11px; text-transform: uppercase;
 		letter-spacing: .06em; }
 	.apps:empty::before { content: attr(data-empty); display: block; padding: 4px 8px; color: var(--muted); }
+	/* A list of checkboxes that opens like a select. */
+	.picker { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+		background: #232323 url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6'><path d='M0 0l5 6 5-6z' fill='%239a9a9a'/></svg>") no-repeat right 7px center;
+		color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit;
+		padding: 3px 22px 3px 6px; min-height: 24px; cursor: pointer; }
+	.picker:hover { border-color: #666; }
+	.picker:focus, .picker[aria-expanded=true] { outline: none; border-color: var(--accent); }
 	.warning { color: #e8a33d; }
 </style>
 </head>
@@ -76,6 +83,14 @@
 	<div id="focusBlock">
 		<p class="hint" data-i18n="hint.focused">Follows the application in the foreground. While it plays no sound, the dial keeps the last one. Click: mute / unmute.</p>
 		<p class="hint warning hidden" id="focusUnavailable" data-i18n="hint.focusUnavailable">The application in the foreground cannot be detected on this system: on Linux, it needs KDE Plasma.</p>
+	</div>
+	<div id="allowedBlock">
+		<div class="row">
+			<label for="allowedToggle" data-i18n="allowed">Allowed applications</label>
+			<button type="button" class="picker" id="allowedToggle" aria-expanded="false" aria-controls="allowedList"></button>
+		</div>
+		<div class="apps hidden" id="allowedList"></div>
+		<p class="hint" data-i18n="hint.allowed">This dial never goes to an unticked application. New applications are ticked.</p>
 	</div>
 	<div id="listBlock">
 		<div class="apps" id="appList"></div>
@@ -196,6 +211,7 @@ async function loadLanguage() {
 		el.textContent = t(el.dataset.i18n) ?? el.dataset.fallback;
 	});
 	renderApps();
+	renderAllowed();
 	renderList();
 	renderDevices();
 	renderDeviceList();
@@ -219,13 +235,36 @@ function renderApps() {
 		select.appendChild(option);
 	};
 	add("", t("app.auto") ?? "Automatic (by dial position)");
-	for (const app of apps) add(app.key, app.name);
+	const disabled = (key) => (dialSettings.disabledApps || []).some((a) => a.key === key);
+	for (const app of apps) if (!disabled(app.key)) add(app.key, app.name);
+	// A disabled app: the dial is automatic until it is ticked again.
+	const chosen = dialSettings.app && !disabled(dialSettings.app) ? dialSettings.app : "";
 	// Keep the chosen app selectable while it is not playing.
-	if (dialSettings.app && !apps.some((a) => a.key === dialSettings.app)) {
+	if (chosen && !apps.some((a) => a.key === dialSettings.app)) {
 		const name = dialSettings.appName || dialSettings.app;
 		add(dialSettings.app, t("app.notPlaying", { name }) ?? `${name} (not playing)`);
 	}
-	select.value = dialSettings.app || "";
+	select.value = chosen;
+}
+
+// Apps this dial may go to: all of them but those unticked (`disabledApps`).
+function renderAllowed() {
+	const disabled = dialSettings.disabledApps || [];
+	const names = disabled.map((d) => (apps.find((a) => a.key === d.key) || d).name).join(", ");
+	const toggle = $("allowedToggle");
+	toggle.textContent = disabled.length ? (t("allowed.except", { names }) ?? `All but ${names}`) : (t("allowed.all") ?? "All");
+	toggle.title = names;
+	const container = $("allowedList");
+	const scroll = container.scrollTop;
+	container.textContent = "";
+	container.dataset.empty = t("list.empty") ?? "No application is playing.";
+	// Unticked apps that are not playing stay listed.
+	const entries = [...apps, ...disabled.filter((d) => !apps.some((a) => a.key === d.key))];
+	renderChecklist(container, entries, "disabledApps",
+		(key) => apps.some((a) => a.key === key),
+		(name) => t("app.notPlaying", { name }) ?? `${name} (not playing)`,
+		() => { renderAllowed(); renderApps(); }, false);
+	container.scrollTop = scroll;
 }
 
 // List mode: ticked apps first, in their order, then the other apps that are playing.
@@ -303,8 +342,9 @@ function renderDevices() {
 	select.value = dialSettings.device || "";
 }
 
-// A checkbox per entry, ticked ones first; ticking or unticking saves `settingsKey`.
-function renderChecklist(container, entries, settingsKey, isPresent, absentLabel, rerender) {
+// A checkbox per entry; ticking or unticking saves `settingsKey`, the list of the ticked
+// entries (or of the unticked ones when `savesTicked` is false).
+function renderChecklist(container, entries, settingsKey, isPresent, absentLabel, rerender, savesTicked = true) {
 	const listed = dialSettings[settingsKey] || [];
 	for (const entry of entries) {
 		if (entry.group) {
@@ -317,10 +357,10 @@ function renderChecklist(container, entries, settingsKey, isPresent, absentLabel
 		const label = document.createElement("label");
 		const box = document.createElement("input");
 		box.type = "checkbox";
-		box.checked = listed.some((l) => l.key === entry.key);
+		box.checked = listed.some((l) => l.key === entry.key) === savesTicked;
 		box.addEventListener("change", () => {
 			const current = (dialSettings[settingsKey] || []).filter((a) => a.key !== entry.key);
-			if (box.checked) current.push({ key: entry.key, name: entry.name });
+			if (box.checked === savesTicked) current.push({ key: entry.key, name: entry.name });
 			dialSettings[settingsKey] = current;
 			saveDialSettings();
 			rerender();
@@ -376,6 +416,7 @@ function showMode() {
 	$("deviceBlock").classList.toggle("hidden", mode !== "device");
 	$("mode").value = mode;
 	$("appRow").classList.toggle("hidden", mode !== "fixed");
+	$("allowedBlock").classList.toggle("hidden", mode !== "fixed" && mode !== "focused");
 	$("focusBlock").classList.toggle("hidden", mode !== "focused");
 	$("focusUnavailable").classList.toggle("hidden", focusAvailable);
 	$("listBlock").classList.toggle("hidden", mode !== "list");
@@ -399,6 +440,7 @@ function showMode() {
 function showDialSettings() {
 	showMode();
 	renderApps();
+	renderAllowed();
 	renderList();
 	renderDevices();
 	renderDeviceList();
@@ -446,6 +488,10 @@ $("app").addEventListener("change", () => {
 	dialSettings.app = key || null;
 	dialSettings.appName = key ? (app ? app.name : dialSettings.appName) : null;
 	saveDialSettings();
+});
+$("allowedToggle").addEventListener("click", () => {
+	const closed = $("allowedList").classList.toggle("hidden");
+	$("allowedToggle").setAttribute("aria-expanded", String(!closed));
 });
 $("click").addEventListener("change", () => {
 	dialSettings.click = $("click").value;
@@ -516,6 +562,7 @@ function connectElgatoStreamDeckSocket(inPort, inUUID, inRegisterEvent, inInfo, 
 			devices = msg.payload.devices || [];
 			perApp = msg.payload.perApp !== false;
 			renderApps();
+			renderAllowed();
 			renderList();
 			renderDevices();
 			renderDeviceList();

@@ -8,6 +8,7 @@ use crate::action::{ClickAction, DialMode, ListedApp, Settings};
 use crate::animation::{self, AppSwitchEffect, IconChange, Transition, Tween};
 use crate::audio::{AppStream, Flow, is_default_device_key, is_device_key};
 use crate::config;
+use crate::marquee::Marquee;
 use crate::render::Screen;
 use crate::state::{self, PLUGIN};
 
@@ -15,8 +16,8 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use openaction::Instance;
-use serde_json::{Map, Value};
+use openaction::{Instance, InstanceId};
+use serde_json::{Map, Value, json};
 
 /// Time between two frames of the "output changed" check animation.
 const CONFIRM_FRAME: Duration = animation::FRAME;
@@ -56,6 +57,8 @@ pub struct Dial {
 	/// App chosen by the user, or the list entry the dial is on (persisted).
 	app_key: Option<String>,
 	app_name: Option<String>,
+	/// Apps this dial never goes to.
+	disabled: Vec<ListedApp>,
 	/// List mode: the apps a click goes through.
 	listed: Vec<ListedApp>,
 	/// Device list mode: the devices a click goes through.
@@ -89,17 +92,13 @@ pub struct Dial {
 	pub(crate) mute: Option<Tween>,
 	/// Feedback effects on the screen (limit, mute, output browsing).
 	pub(crate) effects: animation::Effects,
-	/// A task is sending animation frames (see [`state::redraw`]).
-	pub(crate) animating: bool,
-	/// Number of the animation task that is current: a newer one replaces an older one.
-	pub(crate) animation_task: u64,
-	/// The animation task sleeps longer than a frame (waiting for a scrolling name).
-	pub(crate) animation_slow: bool,
-	/// The long name scrolling on the screen and since when (see [`crate::marquee`]).
-	name_scroll: Option<(String, Instant)>,
+	/// The name on the screen, when it is too long and scrolls.
+	marquee: Option<Marquee>,
+	/// When something on the screen moves next (see [`state::render_dials`]).
+	pub(crate) next_frame: Option<Instant>,
 	/// Image last sent for OpenDeck's window (`Some(None)`: the default one).
 	pub(crate) sent_image: Option<Option<state::ActionImage>>,
-	/// Layout and feedback values last sent to the device (see [`state::redraw`]).
+	/// Layout and feedback values last sent to the device (see [`state::render_dials`]).
 	pub(crate) sent_layout: Option<&'static str>,
 	pub(crate) sent: Map<String, Value>,
 }
@@ -119,6 +118,7 @@ impl Dial {
 			dial_mode: settings.mode,
 			app_key: settings.app.clone(),
 			app_name: settings.app_name.clone(),
+			disabled: settings.disabled_apps.clone(),
 			listed: settings.apps.clone(),
 			listed_devices: settings.device_list.clone(),
 			device: settings.device.clone(),
@@ -139,10 +139,8 @@ impl Dial {
 			bar: None,
 			mute: None,
 			effects: animation::Effects::default(),
-			animating: false,
-			animation_task: 0,
-			animation_slow: false,
-			name_scroll: None,
+			marquee: None,
+			next_frame: None,
 			sent_image: None,
 			sent_layout: None,
 			sent: Map::new(),
@@ -167,13 +165,18 @@ impl Dial {
 		}
 	}
 
-	/// The entries this dial's mode picks from: output devices in Device mode, apps
-	/// otherwise (both come in the same list, see [`crate::audio::output_entries`]).
+	/// The app is unticked in the dial's settings.
+	fn is_disabled(&self, key: &str) -> bool {
+		self.disabled.iter().any(|app| app.key == key)
+	}
+
+	/// The entries this dial's mode picks from: output devices in Device mode, the apps
+	/// allowed on this dial otherwise (both come in the same list, see [`crate::audio::output_entries`]).
 	fn pool<'a>(&self, entries: &'a [AppStream]) -> Vec<&'a AppStream> {
 		let devices = matches!(self.dial_mode(), DialMode::Device | DialMode::DeviceList);
 		entries
 			.iter()
-			.filter(|e| is_device_key(&e.key) == devices)
+			.filter(|e| is_device_key(&e.key) == devices && !self.is_disabled(&e.key))
 			.collect()
 	}
 
@@ -209,11 +212,12 @@ impl Dial {
 				Some((key, name))
 			}
 			DialMode::Fixed => {
-				let key = self.app_key.clone()?;
+				// A disabled app: automatic, until it is allowed again.
+				let key = self.app_key.clone().filter(|key| !self.is_disabled(key))?;
 				let name = self.app_name.clone().unwrap_or_else(|| key.clone());
 				Some((key, name))
 			}
-			DialMode::Focused => PLUGIN.focused_app(),
+			DialMode::Focused => PLUGIN.focused_app(|key| !self.is_disabled(key)),
 			DialMode::List | DialMode::DeviceList => self.list_entry(apps).map(|entry| {
 				// A default device is named after the device it currently is.
 				let name = apps
@@ -285,14 +289,36 @@ impl Dial {
 		}
 	}
 
-	/// Something on the screen still moves at `now`.
-	pub fn is_animating(&self, now: Instant) -> bool {
-		self.is_moving(now) || self.name_scroll.is_some()
+	/// The dial was turned, pressed or touched.
+	fn used(&mut self, now: Instant) {
+		self.last_input = now;
+		if let Some(marquee) = &mut self.marquee {
+			marquee.restart(now);
+		}
+	}
+
+	/// When the screen drawn at `now` changes by itself: the next frame while something
+	/// moves, else the start of the hold ring or of a long name's scrolling. `None`: it
+	/// stays as it is.
+	pub fn next_change(&self, now: Instant) -> Option<Instant> {
+		if self.is_moving(now) {
+			return Some(now + animation::FRAME);
+		}
+		let hold_ring = self
+			.press
+			.as_ref()
+			.filter(|p| !p.rotated && !p.long_fired)
+			.map(|p| p.started + HOLD_HINT);
+		let name = self
+			.marquee
+			.as_ref()
+			.map(|m| now + m.next_change(now).max(animation::FRAME));
+		hold_ring.into_iter().chain(name).min()
 	}
 
 	/// A transition, a glide, an effect, the hold ring or the check animation runs: frames
 	/// every [`animation::FRAME`].
-	pub(crate) fn is_moving(&self, now: Instant) -> bool {
+	pub fn is_moving(&self, now: Instant) -> bool {
 		self.effects.running(now)
 			|| self.hold_progress(now).is_some()
 			|| self.confirm.is_some()
@@ -342,59 +368,42 @@ impl Dial {
 		if let Some(opacity) = self.effects.browse_opacity(now) {
 			for key in ["output_line1", "output_line2"] {
 				if let Some(object) = screen.feedback.get_mut(key).and_then(Value::as_object_mut) {
-					object.insert("opacity".into(), serde_json::json!(opacity));
+					object.insert("opacity".into(), json!(opacity));
 				}
 			}
 		}
 	}
 
-	/// How long the animation task may wait before the next frame: one frame while things
-	/// move, else until a scrolling name starts gliding again.
-	pub fn frame_delay(&self, now: Instant) -> Duration {
-		match &self.name_scroll {
-			Some((name, started)) if !self.is_moving(now) => {
-				crate::marquee::still(name, now.saturating_duration_since(*started))
-					.max(animation::FRAME)
-			}
-			_ => animation::FRAME,
-		}
-	}
-
 	/// Put `name` on the screen's name line: as text when it fits (as `render` built it),
-	/// else as a smoothly scrolling pixmap (see [`crate::marquee`]), which keeps scrolling
-	/// from where it was if `previous` shows the same name. Screens without a name call
-	/// nothing, which ends the scrolling (`state::screen_for` takes
-	/// [`Dial::take_name_scroll`] first).
+	/// else as a scrolling pixmap (see [`crate::marquee`]). `previous` is what
+	/// [`Dial::take_marquee`] returned: the same name goes on from where it was.
 	pub fn show_name(
 		&mut self,
 		screen: &mut Screen,
 		name: &str,
 		now: Instant,
-		previous: Option<(String, Instant)>,
+		previous: Option<Marquee>,
 	) {
-		if !crate::marquee::scrolls(name) {
-			return;
-		}
-		let started = previous
-			.filter(|(shown, _)| shown == name)
-			.map_or(now, |(_, started)| started);
-		let Some((line, _)) = crate::marquee::frame(name, now.saturating_duration_since(started))
-		else {
+		self.marquee = previous
+			.filter(|marquee| marquee.shows(name))
+			.or_else(|| Marquee::new(name, now));
+		let Some(marquee) = &self.marquee else {
 			return;
 		};
-		self.name_scroll = Some((name.to_owned(), started));
+		let line = marquee.frame(now);
 		screen
 			.feedback
-			.insert("app_name".into(), serde_json::json!({ "value": "" }));
+			.insert("app_name".into(), json!({ "value": "" }));
 		screen.feedback.insert(
 			"app_name_scroll".into(),
-			serde_json::json!({ "value": crate::icons::to_data_url(&line), "enabled": true }),
+			json!({ "value": line, "enabled": true }),
 		);
 	}
 
-	/// The scrolling state, cleared until [`Dial::show_name`] sets it again.
-	pub fn take_name_scroll(&mut self) -> Option<(String, Instant)> {
-		self.name_scroll.take()
+	/// The long name on the last screen: gone unless the next screen shows it again with
+	/// [`Dial::show_name`].
+	pub fn take_marquee(&mut self) -> Option<Marquee> {
+		self.marquee.take()
 	}
 
 	/// End the "output changed" screen once it has been shown long enough.
@@ -462,6 +471,7 @@ impl Dial {
 		self.dial_mode = settings.mode;
 		self.app_key = settings.app.clone();
 		self.app_name = settings.app_name.clone();
+		self.disabled = settings.disabled_apps.clone();
 		self.listed = settings.apps.clone();
 		self.listed_devices = settings.device_list.clone();
 		self.device = settings.device.clone();
@@ -476,6 +486,7 @@ impl Dial {
 			mode: self.dial_mode,
 			app: self.app_key.clone(),
 			app_name: self.app_name.clone(),
+			disabled_apps: self.disabled.clone(),
 			apps: self.listed.clone(),
 			device_list: self.listed_devices.clone(),
 			device: self.device.clone(),
@@ -487,7 +498,7 @@ impl Dial {
 	}
 }
 
-pub async fn on_rotate(instance: &Instance, ticks: i16, pressed: bool) {
+pub fn on_rotate(instance: &Instance, ticks: i16, pressed: bool) {
 	let apps = PLUGIN.apps();
 	let routes = PLUGIN.routes();
 	let volume_change = {
@@ -497,7 +508,7 @@ pub async fn on_rotate(instance: &Instance, ticks: i16, pressed: bool) {
 		let outputs_len = dial
 			.selected_app(&apps)
 			.map_or(0, |app| routes.for_key(&app.key).len());
-		dial.last_input = Instant::now();
+		dial.used(Instant::now());
 		dial.confirm = None;
 		let held = pressed || dial.press.is_some();
 		if let Some(press) = dial.press.as_mut() {
@@ -546,17 +557,16 @@ pub async fn on_rotate(instance: &Instance, ticks: i16, pressed: bool) {
 	if let Some((key, volume)) = volume_change {
 		PLUGIN.set_volume(&key, volume);
 	}
-	// Other dials may show the same app.
-	state::redraw_all().await;
+	state::request_redraw();
 }
 
-pub async fn on_down(instance: &Instance) {
+pub fn on_down(instance: &Instance) {
 	let id = PRESS_IDS.fetch_add(1, Ordering::Relaxed);
 	{
 		let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) else {
 			return;
 		};
-		dial.last_input = Instant::now();
+		dial.used(Instant::now());
 		dial.confirm = None;
 		dial.press = Some(Press {
 			id,
@@ -565,8 +575,7 @@ pub async fn on_down(instance: &Instance) {
 			long_fired: false,
 		});
 	}
-	// Starts the frames that draw the hold ring.
-	state::redraw(instance).await;
+	state::request_redraw();
 
 	// Fire the long press while the dial is still held, so the user sees the mode change.
 	let instance_id = instance.instance_id.clone();
@@ -617,12 +626,12 @@ pub async fn on_touch(instance: &Instance, hold: bool) {
 			.dials
 			.get_mut(&instance.instance_id)
 			.is_some_and(|mut dial| {
-				dial.last_input = Instant::now();
+				dial.used(Instant::now());
 				dial.confirm.take().is_some()
 			});
 	if cancelled_confirmation {
 		// Like the dial: input first ends the "output changed" screen.
-		state::redraw(instance).await;
+		state::request_redraw();
 		return;
 	}
 	if hold {
@@ -656,25 +665,28 @@ async fn toggle_mute(instance: &Instance) {
 			dial.effects.pulse(Instant::now());
 			Some(target)
 		});
-	// The pulse starts now, before the mixer reports the change.
-	state::redraw(instance).await;
 	let Some((key, muted)) = target else {
 		log::debug!("Mute: no app playing for this dial");
 		let _ = instance.show_alert().await;
 		return;
 	};
 	log::debug!("Mute {key}: {muted}");
-	let backend = PLUGIN.backend.clone();
-	match tokio::task::spawn_blocking(move || crate::audio::set_muted(&*backend, &key, muted)).await
-	{
-		Ok(Ok(())) => {}
-		Ok(Err(error)) => {
-			log::warn!("Could not change mute: {error}");
-			let _ = instance.show_alert().await;
+	let done = PLUGIN.set_muted(&key, muted);
+	state::request_redraw();
+	let instance_id = instance.instance_id.clone();
+	tokio::spawn(async move {
+		if done.await != Ok(true) {
+			alert(instance_id).await;
 		}
-		Err(_) => log::error!("Mute task panicked"),
+		PLUGIN.changed.notify_one();
+	});
+}
+
+/// Show the host's warning sign on a dial.
+async fn alert(instance_id: InstanceId) {
+	if let Some(instance) = openaction::get_instance(instance_id).await {
+		let _ = instance.show_alert().await;
 	}
-	PLUGIN.changed.notify_one();
 }
 
 async fn on_long_press(instance: &Instance) {
@@ -720,7 +732,7 @@ async fn on_long_press(instance: &Instance) {
 		}
 	};
 	if entered {
-		state::redraw(instance).await;
+		state::request_redraw();
 	} else {
 		let _ = instance.show_alert().await;
 	}
@@ -752,7 +764,7 @@ async fn select_next_app(instance: &Instance) {
 	if let Err(error) = instance.set_settings(&settings).await {
 		log::warn!("Could not save the selected app: {error}");
 	}
-	state::redraw(instance).await;
+	state::request_redraw();
 }
 
 async fn apply_output(instance: &Instance) {
@@ -773,11 +785,18 @@ async fn apply_output(instance: &Instance) {
 
 	let Some((app_key, (output_id, output_name))) = target else {
 		log::debug!("Apply output: no app or no output selected");
-		state::redraw(instance).await;
+		state::request_redraw();
 		let _ = instance.show_alert().await;
 		return;
 	};
 	log::debug!("Moving {app_key} to {output_id}");
+	let instance_id = instance.instance_id.clone();
+	tokio::spawn(route(instance_id, app_key, output_id, output_name));
+}
+
+/// Move the app to the output, or make the device the default one, then confirm it on the
+/// dial. Runs on its own: the audio server may take its time, and the dials must not wait.
+async fn route(instance_id: InstanceId, app_key: String, output_id: String, output_name: String) {
 	let backend = PLUGIN.backend.clone();
 	let input = Flow::of_key(&app_key) == Some(Flow::Input);
 	let result = tokio::task::spawn_blocking(move || {
@@ -786,22 +805,21 @@ async fn apply_output(instance: &Instance) {
 	.await;
 	match result {
 		Ok(Ok(())) => {
-			if let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) {
+			if let Some(mut dial) = PLUGIN.dials.get_mut(&instance_id) {
 				dial.confirm = Some(Confirmation {
 					output_name,
 					input,
 					started: Instant::now(),
 				});
 			}
-			state::redraw(instance).await;
 		}
 		Ok(Err(error)) => {
 			log::warn!("Could not change the output: {error}");
-			state::redraw(instance).await;
-			let _ = instance.show_alert().await;
+			alert(instance_id).await;
 		}
 		Err(_) => log::error!("Output change task panicked"),
 	}
+	state::request_redraw();
 	PLUGIN.changed.notify_one();
 }
 
@@ -884,7 +902,7 @@ pub async fn switch_inactive_dials() {
 			if let Err(error) = instance.set_settings(&settings).await {
 				log::warn!("Could not save the new app: {error}");
 			}
-			state::redraw(&instance).await;
+			state::request_redraw();
 		}
 	}
 }
@@ -952,6 +970,30 @@ mod tests {
 		// An empty list controls nothing, instead of an app by position.
 		dial.listed.clear();
 		assert!(dial.selected_app(&apps).is_none());
+	}
+
+	#[test]
+	fn disabled_apps_are_skipped() {
+		let apps = [app("discord"), app("firefox"), app("spotify")];
+		let settings = Settings {
+			app: Some("firefox".into()),
+			disabled_apps: listed(&["discord", "firefox"]),
+			..Settings::default()
+		};
+		let dial = Dial::new(&settings, 0, true);
+		// The chosen app is disabled: automatic, among the allowed apps.
+		assert_eq!(dial.selected_app(&apps).unwrap().key, "spotify");
+		let cycle: Vec<&str> = dial.cycle(&apps).iter().map(|a| a.key.as_str()).collect();
+		assert_eq!(cycle, ["spotify"]);
+		// Kept when the dial saves its settings, with the chosen app.
+		assert_eq!(dial.settings().disabled_apps, settings.disabled_apps);
+		assert_eq!(dial.settings().app, settings.app);
+		// Every app disabled: nothing to control.
+		let settings = Settings {
+			disabled_apps: listed(&["discord", "firefox", "spotify"]),
+			..Settings::default()
+		};
+		assert!(Dial::new(&settings, 0, true).selected_app(&apps).is_none());
 	}
 
 	#[test]

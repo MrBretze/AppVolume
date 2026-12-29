@@ -18,16 +18,23 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use openaction::{Action, Instance, InstanceId};
 use serde_json::{Map, Value};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 /// After a local volume change, ignore the mixer's (possibly older) value for this long,
 /// so the bar does not jump back while the dial is being turned.
-const PENDING_VOLUME_HOLD: Duration = Duration::from_millis(1000);
+const PENDING_HOLD: Duration = Duration::from_millis(1000);
 
 pub static PLUGIN: LazyLock<Plugin> = LazyLock::new(Plugin::new);
 
 /// Most icon grids kept (see [`Plugin::grid_icon`]).
 const GRID_CACHE_MAX: usize = 64;
+
+/// Least time between two frames sent to the host, on average over a round of
+/// [`render_dials`]: at most 40 a second for all dials together.
+const FRAME_COST: Duration = Duration::from_millis(25);
+
+/// Most focused apps remembered (see [`Plugin::focused_app`]).
+const FOCUSED_APPS_MAX: usize = 32;
 
 /// Opacity of the apps a list-mode dial is not on, in its icon grid.
 const GRID_DIMMED: f32 = 0.45;
@@ -49,13 +56,17 @@ pub struct Plugin {
 	fallback_icon: String,
 	/// Frames of the "output changed" animation, rendered once.
 	check_frames: Vec<String>,
-	/// Key and name of the last focused app that plays audio (Focused mode).
-	focused_app: RwLock<Option<(String, String)>>,
+	/// Keys and names of the focused apps that play audio, last one first (Focused mode).
+	focused_apps: RwLock<Vec<(String, String)>>,
 	/// App key → volume sent to the mixer and when.
 	pending_volumes: DashMap<String, (Volume, Instant)>,
-	volume_writer: mpsc::Sender<(String, Volume)>,
+	/// App key → mute state sent to the mixer and when.
+	pending_mutes: DashMap<String, (bool, Instant)>,
+	mixer_writer: mpsc::Sender<MixerChange>,
 	/// Signalled when the mixer reports a change.
 	pub changed: Arc<Notify>,
+	/// Signalled when the dials must be drawn again (see [`request_redraw`]).
+	redraw: Notify,
 }
 
 #[derive(Default)]
@@ -79,7 +90,7 @@ impl Plugin {
 	fn new() -> Self {
 		let backend = audio::backend();
 		Self {
-			volume_writer: spawn_volume_writer(backend.clone()),
+			mixer_writer: spawn_mixer_writer(backend.clone()),
 			backend,
 			snapshot: RwLock::default(),
 			dials: DashMap::new(),
@@ -88,9 +99,11 @@ impl Plugin {
 			grids: DashMap::new(),
 			fallback_icon: icons::fallback_icon(),
 			check_frames: icons::check_frames(),
-			focused_app: RwLock::new(None),
+			focused_apps: RwLock::new(Vec::new()),
 			pending_volumes: DashMap::new(),
+			pending_mutes: DashMap::new(),
 			changed: Arc::new(Notify::new()),
+			redraw: Notify::new(),
 		}
 	}
 
@@ -100,7 +113,7 @@ impl Plugin {
 		crate::config::get().max_volume.min(backend)
 	}
 
-	/// Apps with locally pending volumes applied.
+	/// Apps with locally pending volumes and mutes applied.
 	pub fn apps(&self) -> Vec<AppStream> {
 		let mut apps = self
 			.snapshot
@@ -110,9 +123,14 @@ impl Plugin {
 			.clone();
 		for app in &mut apps {
 			if let Some(entry) = self.pending_volumes.get(&app.key)
-				&& entry.1.elapsed() < PENDING_VOLUME_HOLD
+				&& entry.1.elapsed() < PENDING_HOLD
 			{
 				app.volume = entry.0;
+			}
+			if let Some(entry) = self.pending_mutes.get(&app.key)
+				&& entry.1.elapsed() < PENDING_HOLD
+			{
+				app.muted = entry.0;
 			}
 		}
 		apps
@@ -151,21 +169,34 @@ impl Plugin {
 		let volume = volume.clamp(0.0, self.max_percent() as f32 / 100.0);
 		self.pending_volumes
 			.insert(app_key.to_owned(), (volume, Instant::now()));
-		if self
-			.volume_writer
-			.send((app_key.to_owned(), volume))
-			.is_err()
-		{
-			log::error!("Volume writer thread is gone");
+		self.write(MixerChange::Volume(app_key.to_owned(), volume));
+	}
+
+	/// Mute or unmute an app without waiting for the mixer. The receiver tells whether it
+	/// did; if not, the dials show the mixer's state again.
+	pub fn set_muted(&self, app_key: &str, muted: bool) -> oneshot::Receiver<bool> {
+		self.pending_mutes
+			.insert(app_key.to_owned(), (muted, Instant::now()));
+		let (done, receiver) = oneshot::channel();
+		self.write(MixerChange::Muted(app_key.to_owned(), muted, done));
+		receiver
+	}
+
+	fn write(&self, change: MixerChange) {
+		if self.mixer_writer.send(change).is_err() {
+			log::error!("Mixer writer thread is gone");
 		}
 	}
 
-	/// Key and name of the last focused app that plays audio (see [`crate::focus`]).
-	pub fn focused_app(&self) -> Option<(String, String)> {
-		self.focused_app
+	/// Key and name of the last focused app that plays audio (see [`crate::focus`]), among
+	/// those a dial allows.
+	pub fn focused_app(&self, allowed: impl Fn(&str) -> bool) -> Option<(String, String)> {
+		self.focused_apps
 			.read()
 			.unwrap_or_else(|e| e.into_inner())
-			.clone()
+			.iter()
+			.find(|(key, _)| allowed(key))
+			.cloned()
 	}
 
 	/// The icons of `keys` in a grid (see [`icons::grid`]): `current` fully drawn, the others
@@ -200,21 +231,41 @@ impl Plugin {
 	}
 }
 
-/// Apply volume changes in order on one thread, coalescing bursts from fast dial turns.
-fn spawn_volume_writer(backend: Arc<dyn AudioBackend>) -> mpsc::Sender<(String, Volume)> {
-	let (tx, rx) = mpsc::channel::<(String, Volume)>();
+/// A change to write to the mixer.
+enum MixerChange {
+	Volume(String, Volume),
+	/// Answered with whether the mixer accepted it.
+	Muted(String, bool, oneshot::Sender<bool>),
+}
+
+/// Write changes to the mixer in order on one thread, so that no dial event waits for the
+/// audio server. Only the last volume of a burst of fast dial turns is written.
+fn spawn_mixer_writer(backend: Arc<dyn AudioBackend>) -> mpsc::Sender<MixerChange> {
+	let (tx, rx) = mpsc::channel::<MixerChange>();
 	let spawned = std::thread::Builder::new()
-		.name("volume-writer".into())
+		.name("mixer-writer".into())
 		.spawn(move || {
 			while let Ok(first) = rx.recv() {
-				let mut latest: Vec<(String, Volume)> = vec![first];
-				while let Ok((key, volume)) = rx.try_recv() {
-					match latest.iter_mut().find(|(k, _)| *k == key) {
-						Some(entry) => entry.1 = volume,
-						None => latest.push((key, volume)),
+				let mut volumes: Vec<(String, Volume)> = Vec::new();
+				for change in std::iter::once(first).chain(rx.try_iter()) {
+					match change {
+						MixerChange::Volume(key, volume) => {
+							match volumes.iter_mut().find(|(k, _)| *k == key) {
+								Some(entry) => entry.1 = volume,
+								None => volumes.push((key, volume)),
+							}
+						}
+						MixerChange::Muted(key, muted, done) => {
+							let result = audio::set_muted(&*backend, &key, muted);
+							if let Err(error) = &result {
+								log::warn!("Could not change the mute of {key}: {error}");
+								PLUGIN.pending_mutes.remove(&key);
+							}
+							let _ = done.send(result.is_ok());
+						}
 					}
 				}
-				for (key, volume) in latest {
+				for (key, volume) in volumes {
 					match audio::set_volume(&*backend, &key, volume) {
 						Ok(()) => log::debug!("Mixer: {key} set to {:.0}%", volume * 100.0),
 						Err(error) => log::warn!("Could not set the volume of {key}: {error}"),
@@ -223,7 +274,7 @@ fn spawn_volume_writer(backend: Arc<dyn AudioBackend>) -> mpsc::Sender<(String, 
 			}
 		});
 	if let Err(error) = spawned {
-		log::error!("Could not start the volume writer thread: {error}");
+		log::error!("Could not start the mixer writer thread: {error}");
 	}
 	tx
 }
@@ -267,7 +318,10 @@ pub async fn refresh() {
 	update_snapshot(mixer);
 	PLUGIN
 		.pending_volumes
-		.retain(|_, (_, at)| at.elapsed() < PENDING_VOLUME_HOLD);
+		.retain(|_, (_, at)| at.elapsed() < PENDING_HOLD);
+	PLUGIN
+		.pending_mutes
+		.retain(|_, (_, at)| at.elapsed() < PENDING_HOLD);
 }
 
 /// The icons already in the cache, to load only new ones (blocking work).
@@ -377,74 +431,90 @@ fn follow_focus(apps: &[AppStream]) {
 	let Some(app) = apps.iter().find(|a| crate::focus::matches(a, &focused)) else {
 		return;
 	};
-	let mut current = PLUGIN
-		.focused_app
+	let mut recent = PLUGIN
+		.focused_apps
 		.write()
 		.unwrap_or_else(|e| e.into_inner());
-	if current.as_ref().map(|(key, _)| key) != Some(&app.key) {
+	if recent.first().map(|(key, _)| key) != Some(&app.key) {
 		log::debug!("Focused app: {}", app.key);
-		*current = Some((app.key.clone(), app.name.clone()));
+		recent.retain(|(key, _)| *key != app.key);
+		recent.insert(0, (app.key.clone(), app.name.clone()));
+		recent.truncate(FOCUSED_APPS_MAX);
 	}
 }
 
-/// Bring a dial's LCD up to date, sending only what changed since last time. Starts a
-/// task that sends the next frames while something moves (see [`crate::animation`]).
-pub async fn redraw(instance: &Instance) {
-	if let Some(task) = send_frame(instance, None).await {
-		tokio::spawn(animate(instance.instance_id.clone(), task));
-	}
+/// Ask for the visible dials to be drawn again. Returns at once: dial events must not wait
+/// for the host, which handles one event of the plugin at a time.
+pub fn request_redraw() {
+	PLUGIN.redraw.notify_one();
 }
 
-/// Send the next frames of a dial until nothing moves any more.
-/// `task` numbers it: when a newer task replaces it, it ends.
-async fn animate(instance_id: InstanceId, task: u64) {
-	let mut delay = animation::FRAME;
+/// Draw the dials, for the life of the plugin: all of them when asked to
+/// ([`request_redraw`]), and each one whose screen moves by itself when its next frame is
+/// due (`Dial::next_frame`).
+///
+/// Everything is sent from here, one round at a time, so frames stay in order, a burst of
+/// dial turns makes one round, and a slow host gets fewer frames instead of a queue of old
+/// ones. Every frame makes OpenDeck redraw the dial in its window before the device gets
+/// it: rounds are spaced by [`FRAME_COST`] per frame sent, which keeps several moving dials
+/// from saturating it.
+pub async fn render_dials() {
+	let mut asked = true;
 	loop {
-		tokio::time::sleep(delay).await;
-		let moving = match openaction::get_instance(instance_id.clone()).await {
-			Some(instance) => send_frame(&instance, Some(task)).await.is_some(),
-			None => false,
-		};
-		let Some(mut dial) = PLUGIN.dials.get_mut(&instance_id) else {
-			return;
-		};
-		if dial.animation_task != task {
-			return;
+		let started = Instant::now();
+		let mut frames = 0;
+		let mut next: Option<Instant> = None;
+		for instance in openaction::visible_instances(crate::action::AppVolumeAction::UUID).await {
+			let due = |now: Instant| {
+				let dial = PLUGIN.dials.get(&instance.instance_id)?;
+				dial.next_frame.filter(|at| *at <= now)
+			};
+			if (asked || due(started).is_some()) && send_frame(&instance, asked).await {
+				frames += 1;
+			}
+			let dial_next = PLUGIN
+				.dials
+				.get(&instance.instance_id)
+				.and_then(|dial| dial.next_frame);
+			next = next.into_iter().chain(dial_next).min();
 		}
-		if !moving {
-			dial.animating = false;
-			return;
-		}
-		// A scrolling name alone needs a frame only when it takes a step.
-		delay = dial.frame_delay(Instant::now());
-		dial.animation_slow = delay > animation::FRAME;
+		let pause = animation::FRAME.max(FRAME_COST * frames);
+		tokio::time::sleep_until((started + pause).into()).await;
+		let request = PLUGIN.redraw.notified();
+		asked = match next {
+			Some(next) => tokio::time::timeout_at(next.into(), request).await.is_ok(),
+			None => {
+				request.await;
+				true
+			}
+		};
 	}
 }
 
-/// Send the current frame. From [`redraw`], returns whether to start [`animate`]; from
-/// [`animate`] (`from_animation`), whether it should go on.
-async fn send_frame(instance: &Instance, task: Option<u64>) -> Option<u64> {
-	let from_animation = task.is_some();
+/// Draw a dial as it is now and send what changed. `asked`: not a frame of an animation.
+/// Returns whether anything was sent.
+async fn send_frame(instance: &Instance, asked: bool) -> bool {
 	let apps = PLUGIN.apps();
 	let routes = PLUGIN.routes();
 	let status = PLUGIN.status();
 	let now = Instant::now();
 
-	let (new_layout, diff, new_image, result) = {
-		let mut dial = PLUGIN.dials.get_mut(&instance.instance_id)?;
-		if task.is_some_and(|task| task != dial.animation_task) {
-			// A newer animation task took over.
-			return None;
-		}
+	let (new_layout, diff, new_image) = {
+		let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) else {
+			return false;
+		};
 		dial.expire_confirmation();
 		let mut target = screen_for(&mut dial, &apps, &routes, status, now);
 		dial.decorate(&mut target, now);
+		let image = action_image(&target, &apps);
+		let screen = dial.frame(target, now);
+		// OpenDeck redraws the dial for a new image as for any message, and saves it in the
+		// profile: once the screen has settled, not at every step of the dial.
 		let new_image =
-			action_image(&target, &apps).filter(|image| dial.sent_image.as_ref() != Some(image));
+			image.filter(|image| !dial.is_moving(now) && dial.sent_image.as_ref() != Some(image));
 		if let Some(image) = &new_image {
 			dial.sent_image = Some(image.clone());
 		}
-		let screen = dial.frame(target, now);
 		let new_layout = (dial.sent_layout != Some(screen.layout)).then_some(screen.layout);
 		if new_layout.is_some() {
 			// Switching layouts resets every item, so everything must be sent again.
@@ -459,26 +529,13 @@ async fn send_frame(instance: &Instance, task: Option<u64>) -> Option<u64> {
 		for (k, v) in &diff {
 			dial.sent.insert(k.clone(), v.clone());
 		}
-		// Decided under the same lock as the frame, so no frame is left out.
-		let moving = dial.is_animating(now);
-		let result = if from_animation {
-			moving.then_some(dial.animation_task)
-		} else {
-			// A new task, unless one runs at full speed: one that sleeps until a scrolling
-			// name's next step is replaced as soon as something else moves.
-			let start = moving && (!dial.animating || (dial.animation_slow && dial.is_moving(now)));
-			start.then(|| {
-				dial.animating = true;
-				dial.animation_slow = false;
-				dial.animation_task += 1;
-				dial.animation_task
-			})
-		};
-		(new_layout, diff, new_image, result)
+		dial.next_frame = dial.next_change(now);
+		(new_layout, diff, new_image)
 	};
 
+	let changed = new_layout.is_some() || !diff.is_empty() || new_image.is_some();
 	// Frames of an animation are not logged: there are 25 per second.
-	if !from_animation && (new_layout.is_some() || !diff.is_empty()) {
+	if asked && (new_layout.is_some() || !diff.is_empty()) {
 		// Values are left out: the icon is a long data URL.
 		log::debug!(
 			"Redraw {}: layout {:?}, keys {:?}",
@@ -508,12 +565,12 @@ async fn send_frame(instance: &Instance, task: Option<u64>) -> Option<u64> {
 			);
 		}
 	}
-	result
+	changed
 }
 
 /// What the image OpenDeck shows for a dial in its window is made of (see
 /// [`icons::action_image`]). Compared to decide when to send a new one.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ActionImage {
 	app_key: String,
 	/// The icon the screen shows (an app's, or a list-mode dial's grid).
@@ -521,6 +578,13 @@ pub struct ActionImage {
 	/// Volume in percent, rounded to 2 % (a finer change would not show), and muted.
 	/// `None` while the app is not playing.
 	level: Option<(u32, bool)>,
+}
+
+/// Without the icon, a long data URL, to keep the debug log readable.
+impl std::fmt::Debug for ActionImage {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{} {:?}", self.app_key, self.level)
+	}
 }
 
 impl ActionImage {
@@ -556,7 +620,7 @@ fn action_image(screen: &Screen, apps: &[AppStream]) -> Option<Option<ActionImag
 	}
 }
 
-/// Make the next [`redraw`] send the whole screen again.
+/// Make the next [`send_frame`] send the whole screen again.
 pub fn forget_sent(instance_id: &str) {
 	if let Some(mut dial) = PLUGIN.dials.get_mut(instance_id) {
 		dial.forget_sent();
@@ -583,7 +647,7 @@ fn screen_for(
 	let max_percent = PLUGIN.max_percent();
 	let fallback = &PLUGIN.fallback_icon;
 	// A long name keeps scrolling from where it was only if this screen shows it again.
-	let scroll = dial.take_name_scroll();
+	let scroll = dial.take_marquee();
 	match status {
 		Status::Unavailable => {
 			return render::volume_screen(
@@ -678,13 +742,6 @@ fn screen_for(
 			)
 			.with_scene(VOLUME_SCENE.into()),
 		},
-	}
-}
-
-/// Redraw every visible dial.
-pub async fn redraw_all() {
-	for instance in openaction::visible_instances(crate::action::AppVolumeAction::UUID).await {
-		redraw(&instance).await;
 	}
 }
 

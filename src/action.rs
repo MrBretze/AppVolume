@@ -19,6 +19,9 @@ pub struct Settings {
 	pub app: Option<String>,
 	/// Its display name, shown while the app is not playing.
 	pub app_name: Option<String>,
+	/// One application and Focused modes: apps this dial never goes to (unticked in the
+	/// settings). Every other app, new ones included, is allowed.
+	pub disabled_apps: Vec<ListedApp>,
 	/// List mode: the apps a click goes through, in order.
 	pub apps: Vec<ListedApp>,
 	/// Device list mode: the devices a click goes through, in order (keys `output:…`,
@@ -56,7 +59,7 @@ pub enum DialMode {
 	DeviceList,
 }
 
-/// An app of a list-mode dial.
+/// An app (or device) of one of the lists of [`Settings`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ListedApp {
@@ -187,7 +190,7 @@ impl Action for AppVolumeAction {
 			instance.instance_id.clone(),
 			Dial::new(settings, slot, PLUGIN.backend.per_app()),
 		);
-		state::redraw(instance).await;
+		state::request_redraw();
 		Ok(())
 	}
 
@@ -216,7 +219,7 @@ impl Action for AppVolumeAction {
 			"Dial {} rotate ticks={ticks} pressed={pressed}",
 			instance.instance_id
 		);
-		dial::on_rotate(instance, ticks, pressed).await;
+		dial::on_rotate(instance, ticks, pressed);
 		Ok(())
 	}
 
@@ -226,7 +229,7 @@ impl Action for AppVolumeAction {
 		_settings: &Self::Settings,
 	) -> OpenActionResult<()> {
 		log::debug!("Dial {} down", instance.instance_id);
-		dial::on_down(instance).await;
+		dial::on_down(instance);
 		Ok(())
 	}
 
@@ -264,7 +267,7 @@ impl Action for AppVolumeAction {
 		if let Some(mut dial) = PLUGIN.dials.get_mut(&instance.instance_id) {
 			dial.apply_settings(settings);
 		}
-		state::redraw(instance).await;
+		state::request_redraw();
 		Ok(())
 	}
 

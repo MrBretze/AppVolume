@@ -3,7 +3,8 @@
 use crate::audio::IconHint;
 
 use base64::Engine;
-use image::{Rgba, RgbaImage, imageops};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ImageBuffer, PixelWithColorType, Rgba, RgbaImage, imageops};
 use resvg::{tiny_skia, usvg};
 
 #[cfg(target_os = "linux")]
@@ -290,9 +291,6 @@ pub struct RingLevel {
 	pub muted: bool,
 }
 
-/// The plugin's logo with the app inside: the ring shows the volume, one full turn for
-/// 100 %; above that, the extra goes round again in red. The app icon takes the place of
-/// the speaker. Without a level, the ring is empty.
 /// A ring segment from `start` to `end` (shares of the whole ring, clockwise from the top),
 /// as an SVG element.
 struct Ring {
@@ -328,6 +326,9 @@ impl Ring {
 	}
 }
 
+/// The plugin's logo with the app inside: the ring shows the volume, one full turn for
+/// 100 %; above that, the extra goes round again in red. The app icon takes the place of
+/// the speaker. Without a level, the ring is empty.
 pub fn action_image(icon: &RgbaImage, level: Option<&RingLevel>) -> String {
 	const CENTER: f32 = 36.0;
 	const RADIUS: f32 = 26.0;
@@ -366,7 +367,8 @@ pub fn action_image(icon: &RgbaImage, level: Option<&RingLevel>) -> String {
 	}
 	let offset = i64::from((ACTION_IMAGE_SIZE - ACTION_ICON_SIZE) / 2);
 	imageops::overlay(&mut canvas, &icon, offset, offset);
-	to_data_url(&canvas)
+	// Sent rarely, but OpenDeck copies it to its window with every message about the dial.
+	encode(&canvas, CompressionType::Best)
 }
 
 /// Size the icon shrinks to while the dial is held, to make room for the hold ring.
@@ -505,9 +507,21 @@ pub fn zoom_frame(old: &RgbaImage, new: &RgbaImage, t: f32) -> String {
 	to_data_url(&canvas)
 }
 
-pub fn to_data_url(img: &RgbaImage) -> String {
+/// `img` as a PNG data URL, encoded fast: animations send 25 a second.
+pub fn to_data_url<P>(img: &ImageBuffer<P, Vec<u8>>) -> String
+where
+	P: PixelWithColorType<Subpixel = u8>,
+{
+	encode(img, CompressionType::Fast)
+}
+
+fn encode<P>(img: &ImageBuffer<P, Vec<u8>>, compression: CompressionType) -> String
+where
+	P: PixelWithColorType<Subpixel = u8>,
+{
 	let mut png = Vec::new();
-	if let Err(error) = img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png) {
+	let encoder = PngEncoder::new_with_quality(&mut png, compression, FilterType::Adaptive);
+	if let Err(error) = img.write_with_encoder(encoder) {
 		log::warn!("Could not encode icon: {error}");
 		return String::new();
 	}
